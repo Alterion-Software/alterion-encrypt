@@ -4,6 +4,7 @@ use actix_web::{
     web, Error, HttpMessage,
     body::{BoxBody, EitherBody, MessageBody},
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::future::{ready, LocalBoxFuture, Ready};
 use futures_util::TryStreamExt;
 use std::{
@@ -139,16 +140,39 @@ pub struct RequestSessionKeys {
 /// An empty prefix is ignored for the same reason: every path starts with `""`, so one empty string
 /// in the list would silently disable the middleware everywhere.
 fn path_is_exempt(path: &str, prefixes: &[String]) -> bool {
-    prefixes.iter().any(|p| {
-        let p = p.trim_end_matches('/');
-        if p.is_empty() {
-            return false;
+    prefixes.iter().any(|p| exempt_pattern_matches(path, p))
+}
+
+/// Does `path` fall inside the subtree named by `pat`?
+///
+/// Compared SEGMENT BY SEGMENT, never as a raw string prefix. A plain `starts_with` makes the
+/// exemption a string prefix, so exempting `/api/upload` would also exempt `/api/uploadmanifest`,
+/// a different endpoint carrying different data. Because an exemption skips decryption entirely,
+/// that is a confidentiality bypass rather than a routing curiosity.
+///
+/// A `*` segment matches exactly one path segment, which is what lets a route with an id in the
+/// MIDDLE be exempted: `/documents/*/summary/stream` reaches a streaming endpoint without having
+/// to exempt the whole of `/documents` and every document body with it.
+///
+/// Matching is prefix-wise over segments, so a pattern also covers everything beneath it.
+/// An empty pattern matches nothing: every path starts with `""`, so honouring one would silently
+/// disable the middleware for the whole scope.
+fn exempt_pattern_matches(path: &str, pat: &str) -> bool {
+    let pat = pat.trim_end_matches('/');
+    if pat.is_empty() {
+        return false;
+    }
+    let pat_segs = pat.trim_start_matches('/').split('/');
+    let path_segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+
+    let mut n = 0usize;
+    for (i, seg) in pat_segs.enumerate() {
+        match path_segs.get(i) {
+            Some(actual) if seg == "*" || seg == *actual => n += 1,
+            _ => return false,
         }
-        path == p
-            || (path.len() > p.len()
-                && path.starts_with(p)
-                && path.as_bytes()[p.len()] == b'/')
-    })
+    }
+    n > 0
 }
 
 pub struct Interceptor {
@@ -182,6 +206,23 @@ pub struct Interceptor {
     ///
     /// Exemption takes precedence over `require_encrypted`. Default: empty.
     pub exempt_paths:          Vec<String>,
+    /// Encrypt `text/event-stream` responses CHUNK BY CHUNK instead of as one envelope.
+    ///
+    /// The ordinary response path encrypts one complete body, which an event stream never becomes:
+    /// collecting it would buffer for the life of the stream and deliver nothing. Sending it in the
+    /// clear instead is worse, because the client authenticated an encrypted request and cannot
+    /// tell it was downgraded.
+    ///
+    /// With this enabled each chunk is sealed on its own and emitted as one `data:` frame holding
+    /// base64 of a standard signed response packet. The client decodes each frame and CONCATENATES
+    /// the plaintext: the outer frames are transport, the inner byte stream is the real SSE feed,
+    /// so a chunk boundary that splits an event is harmless.
+    ///
+    /// Each frame decodes to `{"seq": <u64>, "data": "<chunk text>"}`, so a client can
+    /// detect dropped or reordered frames. Per-chunk sealing authenticates each chunk but not the
+    /// stream as a whole; the sequence number is what closes that gap, and a client that ignores it
+    /// gets no protection from it. Default: `true`.
+    pub encrypt_streams:       bool,
     /// When `true`, a NON-EMPTY request body that is not a valid encrypted packet is rejected with
     /// 400 rather than passed through to the handler.
     ///
@@ -220,6 +261,7 @@ impl Interceptor {
             max_decompressed_bytes: MAX_DECOMPRESSED_SIZE,
             allow_encrypted_get:    false,
             exempt_paths:           Vec::new(),
+            encrypt_streams:        true,
             require_encrypted:      false,
         }
     }
@@ -261,6 +303,7 @@ where
             max_decompressed_bytes: self.max_decompressed_bytes,
             allow_encrypted_get:   self.allow_encrypted_get,
             exempt_paths:          Rc::new(self.exempt_paths.clone()),
+            encrypt_streams:       self.encrypt_streams,
             require_encrypted:     self.require_encrypted,
         }))
     }
@@ -281,6 +324,7 @@ pub struct InterceptorService<S> {
     max_decompressed_bytes: usize,
     allow_encrypted_get:   bool,
     exempt_paths:          Rc<Vec<String>>,
+    encrypt_streams:       bool,
     require_encrypted:     bool,
 }
 
@@ -305,6 +349,7 @@ where
         let max_decompressed_bytes = self.max_decompressed_bytes;
         let allow_encrypted_get   = self.allow_encrypted_get;
         let exempt_paths          = self.exempt_paths.clone();
+        let encrypt_streams       = self.encrypt_streams;
         let require_encrypted     = self.require_encrypted;
 
         Box::pin(async move {
@@ -436,16 +481,110 @@ where
             let (req, res)   = res.into_parts();
             let (head, body) = res.into_parts();
 
+            // The response envelope is single-shot: it encrypts one complete body. An event stream
+            // never completes, so collecting it would buffer for the life of the stream and the
+            // client would receive nothing. Passing it through in the clear instead would be worse,
+            // because the client authenticated an encrypted request and cannot tell it was
+            // downgraded. Neither is acceptable, so this fails loudly and names the remedy.
+            let is_stream = head
+                .headers()
+                .get(actix_web::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/event-stream"));
+            if is_stream {
+                if !encrypt_streams {
+                    tracing::error!(
+                        path = %req.path(),
+                        "alterion-encrypt: refusing to encrypt a streaming response with \
+                         encrypt_streams disabled. Enable it, or add this path to \
+                         Interceptor::exempt_paths (a `*` segment matches one path segment, \
+                         e.g. /documents/*/summary/stream)."
+                    );
+                    return Err(actix_web::error::ErrorInternalServerError(
+                        "streaming responses cannot be encrypted; enable encrypt_streams or exempt this path",
+                    ));
+                }
+
+                // Seal each chunk on its own. `poll_next` is driven directly rather than collecting,
+                // which is the whole point: nothing is buffered and the first chunk reaches the
+                // client immediately.
+                let enc_key = session_keys.enc_key;
+                let mut body = Box::pin(body);
+                let mut seq: u64 = 0;
+                let stream = futures_util::stream::poll_fn(move |cx| {
+                    match body.as_mut().poll_next(cx) {
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                        std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                        std::task::Poll::Ready(Some(Err(_))) => std::task::Poll::Ready(Some(Err(
+                            actix_web::error::ErrorInternalServerError("stream body error"),
+                        ))),
+                        std::task::Poll::Ready(Some(Ok(chunk))) => {
+                            seq = seq.saturating_add(1);
+                            // A JSON frame, so the ORDINARY client decoder handles it: the payload
+                            // of every stream frame is a normal signed response packet, and
+                            // `decode_response_packet::<StreamFrame>` reads it with no new
+                            // primitive. SSE is a text protocol, so the chunk goes in as a string
+                            // rather than being base64-encoded a second time inside the envelope.
+                            let text = String::from_utf8_lossy(&chunk).into_owned();
+                            let frame = serde_json::json!({ "seq": seq, "data": text });
+                            let frame_bytes = match serde_json::to_vec(&frame) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    tracing::error!(error = %e, "alterion-encrypt: frame encode failed");
+                                    return std::task::Poll::Ready(Some(Err(
+                                        actix_web::error::ErrorInternalServerError(
+                                            "stream frame encode failed",
+                                        ),
+                                    )));
+                                }
+                            };
+                            match build_signed_response_raw(&frame_bytes, &enc_key) {
+                                Ok(sealed) => std::task::Poll::Ready(Some(Ok(
+                                    actix_web::web::Bytes::from(format!(
+                                        "data: {}\n\n",
+                                        B64.encode(sealed)
+                                    )),
+                                ))),
+                                // Fail closed here too: a chunk that will not seal leaves as an
+                                // error, never in the clear.
+                                Err(e) => {
+                                    tracing::error!(error = %e, "alterion-encrypt: chunk seal failed");
+                                    std::task::Poll::Ready(Some(Err(
+                                        actix_web::error::ErrorInternalServerError(
+                                            "stream chunk encryption failed",
+                                        ),
+                                    )))
+                                }
+                            }
+                        }
+                    }
+                });
+
+                return Ok(ServiceResponse::new(
+                    req,
+                    head.set_body(BoxBody::new(actix_web::body::BodyStream::new(stream)))
+                        .map_into_right_body(),
+                ));
+            }
+
             let body_bytes = actix_web::body::to_bytes(body)
                 .await
                 .map_err(|_| actix_web::error::ErrorInternalServerError("body collect failed"))?;
 
+            // FAIL CLOSED. Returning the raw body here leaked plaintext to a client that had just
+            // proved it wanted end-to-end encryption, silently and with no way for it to notice.
             let encrypted = match build_signed_response_raw(&body_bytes, &session_keys.enc_key) {
-                Ok(b)  => b,
-                Err(_) => return Ok(ServiceResponse::new(
-                    req,
-                    head.set_body(BoxBody::new(body_bytes)).map_into_right_body(),
-                )),
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        path = %req.path(),
+                        "alterion-encrypt: response encryption failed; refusing to send plaintext"
+                    );
+                    return Err(actix_web::error::ErrorInternalServerError(
+                        "response encryption failed",
+                    ));
+                }
             };
 
             Ok(ServiceResponse::new(

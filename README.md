@@ -14,7 +14,7 @@
 [![Actix-web](https://img.shields.io/badge/Actix--web-4-green?style=flat)](https://actix.rs/)
 [![AES-256-GCM](https://img.shields.io/badge/AES--256--GCM-Encrypted-blue?style=flat)](https://docs.rs/aes-gcm)
 [![GitHub](https://img.shields.io/badge/GitHub-Alterion--Software-181717?style=flat&logo=github&logoColor=white)](https://github.com/Alterion-Software)
-[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.7.0)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.7.0)
+[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.8.0)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.8.0)
 
 _A full end-to-end encryption pipeline for Actix-web — X25519 ECDH key exchange, AES-256-GCM session encryption, Argon2id password hashing, and a MessagePack + Deflate request/response pipeline, all behind a single middleware._
 
@@ -65,7 +65,7 @@ alterion_encrypt
 
 ```toml
 [dependencies]
-alterion-encrypt = "1.7"
+alterion-encrypt = "1.8"
 alterion-ecdh    = "0.3"
 ```
 
@@ -131,6 +131,37 @@ Two limits of `require_encrypted` worth knowing:
   request.
 * A **GET carrying a body** is rejected outright unless `allow_encrypted_get` is also set. Without
   that rule a GET body would never reach the check, leaving any handler that reads one uncovered.
+
+### 2c. Streaming responses
+
+A `text/event-stream` response cannot go through the ordinary response path: that path seals ONE
+complete body, and an event stream never completes, so collecting it would buffer for the life of
+the stream and deliver nothing. Sending it in the clear instead is worse, because the client
+authenticated an encrypted request and has no way to tell it was downgraded.
+
+With `encrypt_streams` (default `true`) each chunk is sealed on its own and emitted as a single
+`data:` frame carrying base64 of an ordinary signed response packet:
+
+```text
+data: <base64( Response { payload, hmac } )>
+
+```
+
+Each frame decrypts to `{"seq": <u64>, "data": "<chunk text>"}` using the SAME
+`decode_response_packet` a client already uses, so no new primitive is needed. Clients must
+**concatenate** `data` across frames: the outer frames are transport, the inner byte stream is the
+real SSE feed, so a chunk boundary that splits an event is harmless.
+
+```js
+const frame = decodeResponsePacket(base64Decode(line.slice(6)), encKey);
+if (frame.seq !== ++expected) throw new Error("stream frame dropped or reordered");
+buffer += frame.data;   // parse SSE out of `buffer`
+```
+
+`seq` counts from 1. Per-frame sealing authenticates each frame but not the stream as a whole, so a
+client that ignores `seq` gets no protection against a dropped or reordered frame.
+
+A client that never handshook still receives the stream as ordinary plaintext SSE.
 
 ### 3. Read the decrypted body in a handler
 
