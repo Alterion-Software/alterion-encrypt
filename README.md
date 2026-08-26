@@ -14,7 +14,7 @@
 [![Actix-web](https://img.shields.io/badge/Actix--web-4-green?style=flat)](https://actix.rs/)
 [![AES-256-GCM](https://img.shields.io/badge/AES--256--GCM-Encrypted-blue?style=flat)](https://docs.rs/aes-gcm)
 [![GitHub](https://img.shields.io/badge/GitHub-Alterion--Software-181717?style=flat&logo=github&logoColor=white)](https://github.com/Alterion-Software)
-[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.4.1)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.4.1)
+[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.7.0)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.7.0)
 
 _A full end-to-end encryption pipeline for Actix-web — X25519 ECDH key exchange, AES-256-GCM session encryption, Argon2id password hashing, and a MessagePack + Deflate request/response pipeline, all behind a single middleware._
 
@@ -65,7 +65,7 @@ alterion_encrypt
 
 ```toml
 [dependencies]
-alterion-encrypt = "1.3"
+alterion-encrypt = "1.7"
 alterion-ecdh    = "0.3"
 ```
 
@@ -85,7 +85,7 @@ async fn main() -> std::io::Result<()> {
 
     HttpServer::new(move || {
         App::new()
-            .wrap(Interceptor { key_store: store.clone(), handshake_store: hs.clone(), replay_store: None })
+            .wrap(Interceptor::new_with_memory_replay(store.clone(), hs.clone()))
             // your routes here
     })
     .bind("0.0.0.0:8080")?
@@ -93,6 +93,44 @@ async fn main() -> std::io::Result<()> {
     .await
 }
 ```
+
+### 2b. Exempting routes, and requiring encryption
+
+By default the interceptor is **opportunistic**: a body that is not a valid encrypted packet is
+passed through to the handler untouched. That is what allows a running deployment to adopt
+encryption one client at a time. It also means encryption is optional, so on its own it is a
+capability rather than a guarantee: strip the envelope and the request still succeeds.
+
+Two controls turn it into a guarantee.
+
+```rust
+let mut interceptor = Interceptor::new_with_memory_replay(store.clone(), hs.clone());
+
+// Routes that must NOT be intercepted, matched on path segments.
+// The middleware has to read a whole body before it can tell whether it is encrypted, which is
+// incompatible with streaming and multipart. Without an exemption, mounting it on a scope that
+// also carries an upload rejects every upload over `max_body_bytes` with a 413, and raising that
+// limit is worse because it buffers the entire upload in memory.
+interceptor.exempt_paths = vec!["/api/plugins/ducts/upload".into()];
+
+// Refuse plaintext on everything else in this scope. Turn this on once every client of the
+// scope encrypts, otherwise you will lock out the ones that do not.
+interceptor.require_encrypted = true;
+```
+
+`exempt_paths` matches on **segment boundaries**, so `/api/upload` covers `/api/upload` and
+`/api/upload/part/1` but never `/api/uploadmanifest`. An empty string in the list is ignored and
+logged: every path starts with `""`, so honouring one would silently disable the middleware for the
+whole scope. Exemption takes precedence over `require_encrypted`.
+
+Two limits of `require_encrypted` worth knowing:
+
+* An **empty** body is still allowed through, because a route carrying no body has no payload to
+  protect and rejecting it would break ordinary bodyless POSTs. Such a route still needs its own
+  authentication. This flag is about the confidentiality of a payload, not about authenticating a
+  request.
+* A **GET carrying a body** is rejected outright unless `allow_encrypted_get` is also set. Without
+  that rule a GET body would never reach the check, leaving any handler that reads one uncovered.
 
 ### 3. Read the decrypted body in a handler
 
