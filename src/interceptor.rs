@@ -4,7 +4,6 @@ use actix_web::{
     web, Error, HttpMessage,
     body::{BoxBody, EitherBody, MessageBody},
 };
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::future::{ready, LocalBoxFuture, Ready};
 use futures_util::TryStreamExt;
 use std::{
@@ -130,6 +129,10 @@ pub struct RequestSessionKeys {
 ///
 /// **Response path** (only when `RequestSessionKeys` is present):
 /// JSON → deflate → msgpack → AES-256-GCM → HMAC-SHA256 → [`Response`](crate::tools::serializer::Response) → msgpack.
+/// Content type of a sealed stream. A plain `text/event-stream` body has been replaced by
+/// length-prefixed MessagePack frames, so it must not keep advertising itself as SSE.
+pub const ENCRYPTED_STREAM_MIME: &str = "application/vnd.alterion.encrypted-stream";
+
 /// Does `path` fall inside one of the exempt subtrees?
 ///
 /// Matched on SEGMENT boundaries, not as a raw string prefix. A plain `starts_with` makes the
@@ -539,12 +542,17 @@ where
                                 }
                             };
                             match build_signed_response_raw(&frame_bytes, &enc_key) {
-                                Ok(sealed) => std::task::Poll::Ready(Some(Ok(
-                                    actix_web::web::Bytes::from(format!(
-                                        "data: {}\n\n",
-                                        B64.encode(sealed)
-                                    )),
-                                ))),
+                                Ok(sealed) => {
+                                    // Length-prefixed MessagePack, NOT base64 in an SSE `data:`
+                                    // line. Every other packet on this wire is msgpack, and an
+                                    // encrypted request cannot use EventSource anyway (it carries a
+                                    // POST body), so the client is already reading the stream by
+                                    // hand and SSE text framing would only cost a third more bytes.
+                                    let mut out = Vec::with_capacity(4 + sealed.len());
+                                    out.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+                                    out.extend_from_slice(&sealed);
+                                    std::task::Poll::Ready(Some(Ok(actix_web::web::Bytes::from(out))))
+                                }
                                 // Fail closed here too: a chunk that will not seal leaves as an
                                 // error, never in the clear.
                                 Err(e) => {
@@ -560,6 +568,13 @@ where
                     }
                 });
 
+                // The body is no longer SSE, so it must not still claim to be: a client keying
+                // off Content-Type has to be able to tell sealed frames from a plain event stream.
+                let mut head = head;
+                head.headers_mut().insert(
+                    actix_web::http::header::CONTENT_TYPE,
+                    actix_web::http::header::HeaderValue::from_static(ENCRYPTED_STREAM_MIME),
+                );
                 return Ok(ServiceResponse::new(
                     req,
                     head.set_body(BoxBody::new(actix_web::body::BodyStream::new(stream)))

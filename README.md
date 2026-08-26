@@ -14,7 +14,7 @@
 [![Actix-web](https://img.shields.io/badge/Actix--web-4-green?style=flat)](https://actix.rs/)
 [![AES-256-GCM](https://img.shields.io/badge/AES--256--GCM-Encrypted-blue?style=flat)](https://docs.rs/aes-gcm)
 [![GitHub](https://img.shields.io/badge/GitHub-Alterion--Software-181717?style=flat&logo=github&logoColor=white)](https://github.com/Alterion-Software)
-[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.8.0)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.8.0)
+[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.9.0)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.9.0)
 
 _A full end-to-end encryption pipeline for Actix-web — X25519 ECDH key exchange, AES-256-GCM session encryption, Argon2id password hashing, and a MessagePack + Deflate request/response pipeline, all behind a single middleware._
 
@@ -65,7 +65,7 @@ alterion_encrypt
 
 ```toml
 [dependencies]
-alterion-encrypt = "1.8"
+alterion-encrypt = "1.9"
 alterion-ecdh    = "0.3"
 ```
 
@@ -139,21 +139,31 @@ complete body, and an event stream never completes, so collecting it would buffe
 the stream and deliver nothing. Sending it in the clear instead is worse, because the client
 authenticated an encrypted request and has no way to tell it was downgraded.
 
-With `encrypt_streams` (default `true`) each chunk is sealed on its own and emitted as a single
-`data:` frame carrying base64 of an ordinary signed response packet:
+With `encrypt_streams` (default `true`) each chunk is sealed on its own and written as a
+length-prefixed MessagePack frame:
 
 ```text
-data: <base64( Response { payload, hmac } )>
-
+[ u32 big-endian length ][ msgpack Response { payload, hmac } ]
+[ u32 big-endian length ][ msgpack Response { payload, hmac } ]
+...
 ```
+
+There is no base64 and no SSE text framing. Every other packet on this wire is MessagePack, and an
+encrypted request cannot use `EventSource` anyway because it carries a POST body, so the client is
+already reading the stream by hand and text framing would only cost a third more bytes.
+
+The response `Content-Type` is rewritten to `application/vnd.alterion.encrypted-stream`, so a client
+can tell sealed frames from a plain event stream.
 
 Each frame decrypts to `{"seq": <u64>, "data": "<chunk text>"}` using the SAME
 `decode_response_packet` a client already uses, so no new primitive is needed. Clients must
-**concatenate** `data` across frames: the outer frames are transport, the inner byte stream is the
-real SSE feed, so a chunk boundary that splits an event is harmless.
+**concatenate** `data` across frames: the frames are transport, the inner byte stream is the real
+SSE feed, so a chunk boundary that splits an event is harmless.
 
 ```js
-const frame = decodeResponsePacket(base64Decode(line.slice(6)), encKey);
+// alterion-encrypt-js exposes this as decodeEncryptedStream
+const len   = view.getUint32(offset);
+const frame = decodeResponsePacket(bytes.subarray(offset + 4, offset + 4 + len), new Uint8Array(encKey));
 if (frame.seq !== ++expected) throw new Error("stream frame dropped or reordered");
 buffer += frame.data;   // parse SSE out of `buffer`
 ```
