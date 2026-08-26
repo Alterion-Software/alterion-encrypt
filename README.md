@@ -14,7 +14,7 @@
 [![Actix-web](https://img.shields.io/badge/Actix--web-4-green?style=flat)](https://actix.rs/)
 [![AES-256-GCM](https://img.shields.io/badge/AES--256--GCM-Encrypted-blue?style=flat)](https://docs.rs/aes-gcm)
 [![GitHub](https://img.shields.io/badge/GitHub-Alterion--Software-181717?style=flat&logo=github&logoColor=white)](https://github.com/Alterion-Software)
-[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.4.1)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.4.1)
+[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.9.0)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.9.0)
 
 _A full end-to-end encryption pipeline for Actix-web — X25519 ECDH key exchange, AES-256-GCM session encryption, Argon2id password hashing, and a MessagePack + Deflate request/response pipeline, all behind a single middleware._
 
@@ -65,7 +65,7 @@ alterion_encrypt
 
 ```toml
 [dependencies]
-alterion-encrypt = "1.3"
+alterion-encrypt = "1.9"
 alterion-ecdh    = "0.3"
 ```
 
@@ -85,7 +85,7 @@ async fn main() -> std::io::Result<()> {
 
     HttpServer::new(move || {
         App::new()
-            .wrap(Interceptor { key_store: store.clone(), handshake_store: hs.clone(), replay_store: None })
+            .wrap(Interceptor::new_with_memory_replay(store.clone(), hs.clone()))
             // your routes here
     })
     .bind("0.0.0.0:8080")?
@@ -93,6 +93,85 @@ async fn main() -> std::io::Result<()> {
     .await
 }
 ```
+
+### 2b. Exempting routes, and requiring encryption
+
+By default the interceptor is **opportunistic**: a body that is not a valid encrypted packet is
+passed through to the handler untouched. That is what allows a running deployment to adopt
+encryption one client at a time. It also means encryption is optional, so on its own it is a
+capability rather than a guarantee: strip the envelope and the request still succeeds.
+
+Two controls turn it into a guarantee.
+
+```rust
+let mut interceptor = Interceptor::new_with_memory_replay(store.clone(), hs.clone());
+
+// Routes that must NOT be intercepted, matched on path segments.
+// The middleware has to read a whole body before it can tell whether it is encrypted, which is
+// incompatible with streaming and multipart. Without an exemption, mounting it on a scope that
+// also carries an upload rejects every upload over `max_body_bytes` with a 413, and raising that
+// limit is worse because it buffers the entire upload in memory.
+interceptor.exempt_paths = vec!["/api/plugins/ducts/upload".into()];
+
+// Refuse plaintext on everything else in this scope. Turn this on once every client of the
+// scope encrypts, otherwise you will lock out the ones that do not.
+interceptor.require_encrypted = true;
+```
+
+`exempt_paths` matches on **segment boundaries**, so `/api/upload` covers `/api/upload` and
+`/api/upload/part/1` but never `/api/uploadmanifest`. An empty string in the list is ignored and
+logged: every path starts with `""`, so honouring one would silently disable the middleware for the
+whole scope. Exemption takes precedence over `require_encrypted`.
+
+Two limits of `require_encrypted` worth knowing:
+
+* An **empty** body is still allowed through, because a route carrying no body has no payload to
+  protect and rejecting it would break ordinary bodyless POSTs. Such a route still needs its own
+  authentication. This flag is about the confidentiality of a payload, not about authenticating a
+  request.
+* A **GET carrying a body** is rejected outright unless `allow_encrypted_get` is also set. Without
+  that rule a GET body would never reach the check, leaving any handler that reads one uncovered.
+
+### 2c. Streaming responses
+
+A `text/event-stream` response cannot go through the ordinary response path: that path seals ONE
+complete body, and an event stream never completes, so collecting it would buffer for the life of
+the stream and deliver nothing. Sending it in the clear instead is worse, because the client
+authenticated an encrypted request and has no way to tell it was downgraded.
+
+With `encrypt_streams` (default `true`) each chunk is sealed on its own and written as a
+length-prefixed MessagePack frame:
+
+```text
+[ u32 big-endian length ][ msgpack Response { payload, hmac } ]
+[ u32 big-endian length ][ msgpack Response { payload, hmac } ]
+...
+```
+
+There is no base64 and no SSE text framing. Every other packet on this wire is MessagePack, and an
+encrypted request cannot use `EventSource` anyway because it carries a POST body, so the client is
+already reading the stream by hand and text framing would only cost a third more bytes.
+
+The response `Content-Type` is rewritten to `application/vnd.alterion.encrypted-stream`, so a client
+can tell sealed frames from a plain event stream.
+
+Each frame decrypts to `{"seq": <u64>, "data": "<chunk text>"}` using the SAME
+`decode_response_packet` a client already uses, so no new primitive is needed. Clients must
+**concatenate** `data` across frames: the frames are transport, the inner byte stream is the real
+SSE feed, so a chunk boundary that splits an event is harmless.
+
+```js
+// alterion-encrypt-js exposes this as decodeEncryptedStream
+const len   = view.getUint32(offset);
+const frame = decodeResponsePacket(bytes.subarray(offset + 4, offset + 4 + len), new Uint8Array(encKey));
+if (frame.seq !== ++expected) throw new Error("stream frame dropped or reordered");
+buffer += frame.data;   // parse SSE out of `buffer`
+```
+
+`seq` counts from 1. Per-frame sealing authenticates each frame but not the stream as a whole, so a
+client that ignores `seq` gets no protection against a dropped or reordered frame.
+
+A client that never handshook still receives the stream as ordinary plaintext SSE.
 
 ### 3. Read the decrypted body in a handler
 
