@@ -14,7 +14,7 @@
 [![Actix-web](https://img.shields.io/badge/Actix--web-4-green?style=flat)](https://actix.rs/)
 [![AES-256-GCM](https://img.shields.io/badge/AES--256--GCM-Encrypted-blue?style=flat)](https://docs.rs/aes-gcm)
 [![GitHub](https://img.shields.io/badge/GitHub-Alterion--Software-181717?style=flat&logo=github&logoColor=white)](https://github.com/Alterion-Software)
-[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.9.0)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.9.0)
+[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.10.0)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.10.0)
 
 _A full end-to-end encryption pipeline for Actix-web — X25519 ECDH key exchange, AES-256-GCM session encryption, Argon2id password hashing, and a MessagePack + Deflate request/response pipeline, all behind a single middleware._
 
@@ -29,8 +29,15 @@ _A full end-to-end encryption pipeline for Actix-web — X25519 ECDH key exchang
 Each request from the client is packaged as a `Request`:
 
 ```
-Client → Request { data: AES-256-GCM ciphertext, kx, client_pk: ephemeral X25519, key_id, ts }
+Client → Request { v: 2, data: AES-256-GCM ciphertext, kx, client_pk: ephemeral X25519, key_id, ts, ctx }
 ```
+
+This is the **v2 envelope** (alterion-encrypt 1.10 / JS 1.5). The `kx` tag covers `key_id`,
+`client_pk`, `ts` and `ctx`; the `data` tag covers those plus `kx`. Request, response and stream
+frames use three keys derived from the session key with distinct HKDF labels. The legacy v1
+envelope (no `v`, no associated data) is still decoded while the `legacy_envelope` feature is on
+and `Interceptor::accept_legacy_envelope` is `true`, both of which are the default for this
+release. See **Envelope versions** below for the rollout order.
 
 The `Interceptor` middleware:
 
@@ -39,7 +46,12 @@ The `Interceptor` middleware:
 
 `build_request_packet` and `decode_response_packet` in `tools::serializer` implement the matching client-side pipeline so Rust clients can participate in the same exchange without re-implementing the protocol.
 
-The X25519 key pair rotates automatically on a configurable interval with a 300-second grace window so in-flight requests using the previous key still succeed.
+The X25519 key pair rotates automatically on a configurable interval with a 300-second grace window so in-flight requests using the previous key still succeed. Every key, the current one included, is refused once its lifetime (`interval + 300` s) has passed, so a deployment that never starts rotation fails closed instead of serving one key forever.
+
+> **Forward secrecy applies to the handshake path only.** A request built against a single-use
+> `hs_` key (`init_handshake`) cannot be decrypted after the fact. The static rotating key has
+> no forward secrecy: whoever obtains it can read every captured request made to it during its
+> lifetime. Browser clients use the handshake path by default.
 
 ---
 
@@ -65,7 +77,7 @@ alterion_encrypt
 
 ```toml
 [dependencies]
-alterion-encrypt = "1.9"
+alterion-encrypt = "1.10"
 alterion-ecdh    = "0.3"
 ```
 
@@ -220,9 +232,37 @@ The `public_key` is a base64-encoded 32-byte X25519 public key for the client to
 | `get_current_public_key(store)` | Returns `(key_id, base64_public_key)` for the active key |
 | `ecdh(store, key_id, client_pk)` | Performs X25519 ECDH, returns `(shared_secret, server_pk_bytes)` |
 
-The grace window is fixed at **300 seconds**. The previous key remains valid for 5 minutes after rotation so any request encrypted just before a rotation still decrypts successfully.
+The grace window is fixed at **300 seconds**, measured from the moment of rotation: the previous key remains valid for 5 minutes after it is retired, however long it waited pre-warmed in `next`. The current key is also checked against its own `expires_at` (`interval + 300` s from activation).
 
-> **Frontend note:** Pre-fetch a new public key at `rotation_interval − 300` seconds so the cached key is never stale when a rotation occurs.
+> **Frontend note:** Pre-fetch a new public key at `rotation_interval - 300` seconds so the cached key is never stale when a rotation occurs.
+
+### Signed served keys (optional)
+
+`IdentityKey` (Ed25519) signs each served key as `server_pk || key_id || u64le(expiry)`;
+`get_current_public_key_signed` and `init_handshake_signed` return `{ key_id, public_key, expiry, sig }`,
+which the JS `alterion-auth` key loader verifies when `setServerIdentityKey` is configured. On a
+web client this is a mitigation against a poisoned key endpoint, not a second trust anchor: the
+identity public key reaches the browser over the same TLS origin as the bundle.
+
+---
+
+## Envelope versions
+
+| | v1 (legacy) | v2 |
+|---|---|---|
+| Emitted by | JS `alterion-encrypt` <= 1.4, Rust <= 1.9 | JS >= 1.5, Rust >= 1.10 |
+| `ts`, `key_id`, `client_pk`, `ctx` authenticated | no | yes (AAD of `kx` and `data`) |
+| Request / response / stream keys | one `enc_key` | HKDF labels `alterion-v2-request`, `-response`, `-response-mac` |
+| Stream end marker | none | final frame `{"fin": true}` |
+| Server accepts | while `legacy_envelope` feature on and `accept_legacy_envelope = true` | always |
+
+Rollout: publish the crates, deploy every server with legacy accepted (default), ship the JS
+client, then set `accept_legacy_envelope = false` (or build with `default-features = false`).
+While legacy is accepted, a captured v1 static-key packet can be resent with a fresh `ts` once
+the replay store has forgotten it; the interceptor logs a warning at startup for that reason.
+
+`require_encrypted` is now **on by default**. A scope that still has plaintext clients must set
+it to `false` explicitly while they migrate.
 
 ---
 
@@ -308,16 +348,16 @@ Any Serialize value
   MessagePack encode  ──→  ByteBuf
         │
         ▼
-  AES-256-GCM encrypt  (random enc_key — stored client-side by request ID)
-        │
-        ▼
   Ephemeral X25519 keygen  ──→  ECDH(client_sk, server_pk)  ──→  HKDF-SHA256  ──→  wrap_key
         │
         ▼
-  AES-256-GCM wrap enc_key  (wrap_key)  ──→  kx
+  AES-256-GCM wrap enc_key  (wrap_key, aad = key_id | client_pk | ts | ctx)  ──→  kx
         │
         ▼
-  Request { data, kx, client_pk, key_id, ts }
+  AES-256-GCM encrypt  (HKDF(enc_key, "alterion-v2-request"), aad = key_id | client_pk | kx | ts | ctx)
+        │
+        ▼
+  Request { v: 2, data, kx, client_pk, key_id, ts, ctx }
         │
         ▼
   MessagePack encode  ──→  wire bytes
@@ -325,7 +365,9 @@ Any Serialize value
 
 `enc_key` is returned to the caller and must be stored client-side (e.g. keyed by request ID).
 The `kx` lets the server recover `enc_key` via ECDH without it ever appearing in plain
-text on the wire. AES-GCM authentication tags on both `data` and `kx` ensure integrity.
+text on the wire. The AES-GCM tags on `kx` and `data` cover the envelope fields, so a captured
+packet cannot have its timestamp, key id or route rewritten. `build_request_packet_with_context`
+sets `ctx` to `"METHOD /path"`; the server refuses the packet on any other route.
 
 ### Server response (`build_signed_response`)
 

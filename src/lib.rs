@@ -16,15 +16,27 @@
 //!
 //! ## Security properties
 //!
-//! - **Forward secrecy** — each request uses a fresh ephemeral X25519 keypair; compromise of the
-//!   server's long-term key does not expose past traffic.
-//! - **Payload confidentiality** — AES-256-GCM with a randomly-generated per-request key; the key
+//! - **Forward secrecy, handshake path only.** A request built against a single-use handshake
+//!   key (`hs_` id from [`init_handshake`]) is unrecoverable once the server has used that key,
+//!   because the key is deleted on first use. The STATIC path ([`get_current_public_key`]) has
+//!   no forward secrecy: the server side is a rotating static key that lives for
+//!   `interval + 300` seconds, and whoever obtains it can decrypt every captured request made
+//!   to it in that window. Only the client's X25519 key is ephemeral there.
+//! - **Payload confidentiality.** AES-256-GCM with a randomly-generated per-request key; the key
 //!   itself is wrapped with the ECDH-derived wrap key so only the server can recover it.
-//! - **Response integrity** — HMAC-SHA256 over the ciphertext, keyed with a key domain-separated
-//!   from the encryption key via HKDF-SHA256 (`"alterion-response-mac"` label).
-//! - **Replay protection** — each packet carries a Unix timestamp validated within ±30 seconds; an
-//!   optional Redis store (`replay_store`) rejects duplicate `wrapped_key` values.
-//! - **Password security** — Argon2id (65 536 KiB, 3 passes, 4 lanes) with a randomly-generated
+//! - **Envelope authenticity (v2).** The wrapped key's tag covers `key_id`, `client_pk`, `ts`
+//!   and the optional request context; the body's tag covers those plus `kx`. A captured packet
+//!   cannot have its timestamp, key id or route rewritten.
+//! - **Direction separation (v2).** Request, response and stream-frame keys are derived from the
+//!   session key with distinct HKDF labels and distinct associated data, so a response cannot be
+//!   replayed as a request and a stream frame cannot stand in for a response or another frame.
+//! - **Response integrity.** HMAC-SHA256 over the ciphertext, keyed with a key domain-separated
+//!   from the encryption key via HKDF-SHA256.
+//! - **Replay protection.** Each packet carries a Unix timestamp validated within +/-30 seconds;
+//!   the replay store (in-memory or Redis) remembers each `kx` for longer than that window. With a
+//!   v2 envelope that is complete. With the legacy envelope the timestamp is unauthenticated and
+//!   the replay store is the only control; see `Interceptor::accept_legacy_envelope`.
+//! - **Password security.** Argon2id (65 536 KiB, 3 passes, 4 lanes) with a randomly-generated
 //!   pepper stored in the OS keyring and rotatable without invalidating existing hashes.
 //!
 //! ## Typical server setup
@@ -46,7 +58,7 @@
 //!         Some(b) => b,
 //!         None    => return HttpResponse::BadRequest().body("missing encrypted body"),
 //!     };
-//!     // body.0 is the raw decrypted bytes — deserialise however you like
+//!     // body.0 is the raw decrypted bytes: deserialise however you like
 //!     HttpResponse::Ok().json(serde_json::json!({ "ok": true }))
 //! }
 //!
@@ -73,7 +85,9 @@ pub mod tools;
 
 pub use alterion_ecdh::{
     KeyStore, KeyEntry, EcdhError, HandshakeStore,
-    init_key_store, init_handshake_store,
-    start_rotation, get_current_public_key,
+    init_key_store, init_handshake_store, init_handshake_raw,
+    start_rotation, get_current_public_key, get_current_public_key_raw,
     ecdh, init_handshake, ecdh_ephemeral, prune_handshakes,
+    IdentityKey, SignedServedKey, verify_served_key,
+    get_current_public_key_signed, init_handshake_signed,
 };

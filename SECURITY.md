@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 1.4.x   | Yes       |
-| 1.3.x   | No        |
-| < 1.3   | No        |
+| 1.10.x  | Yes       |
+| 1.9.x   | Security fixes only, until the v2 envelope rollout completes |
+| < 1.9   | No        |
 
 ## Reporting a Vulnerability
 

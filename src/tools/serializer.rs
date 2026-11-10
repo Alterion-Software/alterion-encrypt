@@ -1,44 +1,68 @@
 // SPDX-License-Identifier: GPL-3.0
 //! Wire-format serialisation and the client/server encryption pipeline.
 //!
-//! ## Request pipeline (client → server)
+//! ## Envelope versions
+//!
+//! Two request envelopes are on the wire. Both are the same MessagePack map; v2 adds `v` and
+//! `ctx` and changes what the AEAD tags cover.
+//!
+//! | | v1 (legacy) | v2 (current) |
+//! |---|---|---|
+//! | `v` field | absent | `2` |
+//! | `kx` tag covers | the wrapped key only | `key_id`, `client_pk`, `ts`, `ctx` |
+//! | `data` tag covers | the body only | `key_id`, `client_pk`, `kx`, `ts`, `ctx` |
+//! | body key | `enc_key` directly | HKDF(`enc_key`, `"alterion-v2-request"`) |
+//! | response key | `enc_key` directly | HKDF(`enc_key`, `"alterion-v2-response"`), AAD `"alterion-resp-v2"` |
+//! | stream frame key | `enc_key` directly | response key, AAD `"alterion-stream-v2" || seq` |
+//! | stream end | none | a final frame with `"fin": true` |
+//!
+//! In v1 nothing authenticates `ts`, so a captured static-key packet can be resent with a fresh
+//! timestamp once the replay store has forgotten it. v2 closes that: the timestamp is under the
+//! `kx` tag, so a rewritten `ts` fails before any key is touched. Request, response and stream
+//! keys are distinct, so a response cannot be fed back as a request and a frame cannot stand in
+//! for a whole response.
+//!
+//! The server decodes both while the `legacy_envelope` feature is on (default). Encoders in
+//! this module emit v2; the v1 encoder exists only behind the feature, for migration tests.
+//!
+//! ## Request pipeline (client to server)
 //!
 //! ```text
 //! T (Serialize)
-//!   → serde_json::to_vec
-//!   → deflate compress
-//!   → msgpack encode (ByteBuf)
-//!   → AES-256-GCM encrypt  (random enc_key)
-//!   → ECDH wrap enc_key    (ephemeral X25519 + HKDF-SHA256 wrap key)
-//!   → Request { data, wrapped_key, client_pk, key_id, ts }
-//!   → msgpack encode
-//!   → send over the wire
+//!   -> serde_json::to_vec
+//!   -> deflate compress
+//!   -> msgpack encode (ByteBuf)
+//!   -> AES-256-GCM encrypt  (request key, aad = envelope fields)
+//!   -> ECDH wrap enc_key    (ephemeral X25519 + HKDF-SHA256 wrap key, aad = key_id|client_pk|ts|ctx)
+//!   -> Request { v, data, kx, client_pk, key_id, ts, ctx }
+//!   -> msgpack encode
 //! ```
 //!
 //! On the server side [`Interceptor`](crate::interceptor::Interceptor) calls
-//! [`deserialize_packet`] → ECDH → [`derive_wrap_key`] → unwrap `enc_key` → AES-GCM decrypt →
-//! injects [`DecryptedBody`](crate::interceptor::DecryptedBody). Handlers then call
-//! [`decode_request_payload`] to finish the deserialisation.
+//! [`deserialize_packet`] -> ECDH -> [`derive_wrap_key`] -> [`unwrap_session_key`] ->
+//! [`open_request_data`] and injects [`DecryptedBody`](crate::interceptor::DecryptedBody).
+//! Handlers then call [`decode_request_payload`] to finish the deserialisation.
 //!
-//! ## Response pipeline (server → client)
+//! ## Response pipeline (server to client)
 //!
 //! ```text
 //! raw JSON bytes
-//!   → deflate compress
-//!   → msgpack encode
-//!   → AES-256-GCM encrypt  (same enc_key the client generated)
-//!   → HMAC-SHA256          (mac key = HKDF-SHA256(enc_key, "alterion-response-mac"))
-//!   → Response { payload, hmac }
-//!   → msgpack encode
+//!   -> deflate compress
+//!   -> msgpack encode
+//!   -> AES-256-GCM encrypt  (response key, aad = "alterion-resp-v2")
+//!   -> HMAC-SHA256          (mac key, over aad || ciphertext)
+//!   -> Response { v, payload, hmac }
+//!   -> msgpack encode
 //! ```
 //!
-//! Clients call [`decode_response_packet`] which verifies the HMAC before decrypting.
+//! Clients call [`decode_response_packet`], which verifies the HMAC before decrypting.
 //!
 //! ## Replay protection
 //! Every [`Request`] carries a Unix timestamp (`ts`). [`deserialize_packet`] rejects packets whose
-//! `ts` deviates more than [`REPLAY_WINDOW_SECS`] (30 s) from the server clock. Combined with the
-//! optional Redis `replay_store` in the interceptor, this prevents both delayed-replay and
-//! duplicate-submission attacks.
+//! `ts` deviates more than [`REPLAY_WINDOW_SECS`] from the server clock. The interceptor's replay
+//! store remembers each `kx` for [`REPLAY_STORE_TTL_SECS`], which is longer than the whole
+//! acceptance span, so with a v2 envelope a packet is either inside the window and remembered, or
+//! outside it and refused.
 use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use serde_bytes::ByteBuf;
@@ -48,7 +72,10 @@ use flate2::Compression;
 use std::io::{Write, Read};
 use hkdf::Hkdf;
 use sha2::Sha256;
+use zeroize::Zeroizing;
 use crate::tools::helper::hmac;
+use crate::tools::crypt::{aes_encrypt_aad, aes_decrypt_aad};
+#[cfg(feature = "legacy_envelope")]
 use crate::tools::crypt::{aes_encrypt, aes_decrypt};
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 use rand_core::{RngCore, OsRng};
@@ -56,10 +83,29 @@ use rand_core::{RngCore, OsRng};
 /// Maximum acceptable timestamp skew (seconds) between client and server for replay protection.
 pub const REPLAY_WINDOW_SECS: i64 = 30;
 
+/// How long the replay store remembers a `kx`. Must exceed the full acceptance span
+/// (`2 * REPLAY_WINDOW_SECS + 1`), otherwise a packet captured at one edge of the window is
+/// forgotten while still acceptable at the other.
+pub const REPLAY_STORE_TTL_SECS: u64 = (2 * REPLAY_WINDOW_SECS as u64) + 30;
+
 /// Default cap on decompressed payload size used by [`decode_request_payload`] and [`decode_response_packet`].
 /// The [`crate::interceptor::Interceptor`] exposes `max_decompressed_bytes` so operators can set
 /// a higher (or lower) limit per deployment without recompiling.
 pub const MAX_DECOMPRESSED_SIZE: usize = 10 * 1024 * 1024; // 10 MiB
+
+/// The envelope version this crate emits.
+pub const ENVELOPE_V2: u8 = 2;
+/// Marker for a packet with no `v` field.
+pub const ENVELOPE_LEGACY: u8 = 0;
+
+const LABEL_REQUEST:      &[u8] = b"alterion-v2-request";
+const LABEL_RESPONSE:     &[u8] = b"alterion-v2-response";
+const LABEL_RESPONSE_MAC: &[u8] = b"alterion-v2-response-mac";
+const AAD_KX:             &[u8] = b"alterion-kx-v2";
+const AAD_REQUEST:        &[u8] = b"alterion-req-v2";
+/// Associated data of a single (non-stream) v2 response.
+pub const RESPONSE_AAD:   &[u8] = b"alterion-resp-v2";
+const AAD_STREAM:         &[u8] = b"alterion-stream-v2";
 
 /// Derives a 32-byte AES wrapping key from the ECDH shared secret via HKDF-SHA256,
 /// binding both parties' public keys into the derivation via the salt.
@@ -69,32 +115,74 @@ pub fn derive_wrap_key(
     shared_secret: &[u8; 32],
     client_pk:     &[u8; 32],
     server_pk:     &[u8; 32],
-) -> [u8; 32] {
+) -> Zeroizing<[u8; 32]> {
     let mut salt = [0u8; 64];
     salt[..32].copy_from_slice(client_pk);
     salt[32..].copy_from_slice(server_pk);
     let hk = Hkdf::<Sha256>::new(Some(&salt), shared_secret);
-    let mut key = [0u8; 32];
-    hk.expand(b"alterion-wrap", &mut key).expect("HKDF expand failed");
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(b"alterion-wrap", key.as_mut()).expect("HKDF expand failed");
     key
 }
 
-/// Derives a 32-byte HMAC key from the session AES key via HKDF-SHA256.
-///
-/// Keeps the HMAC key domain-separated from the AES encryption key so neither leaks information
-/// about the other. Used internally by [`build_signed_response_raw`] and [`decode_response_packet`].
-fn derive_response_mac_key(enc_key: &[u8; 32]) -> [u8; 32] {
-    let hk = Hkdf::<Sha256>::new(None, enc_key);
-    let mut mac_key = [0u8; 32];
-    hk.expand(b"alterion-response-mac", &mut mac_key).expect("HKDF expand failed");
-    mac_key
+fn hkdf_label(master: &[u8; 32], label: &[u8]) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(None, master);
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(label, key.as_mut()).expect("HKDF expand failed");
+    key
+}
+
+/// v2 key schedule. All three are derived from the one `enc_key` the client wrapped in `kx`.
+pub fn derive_request_key(master: &[u8; 32]) -> Zeroizing<[u8; 32]> { hkdf_label(master, LABEL_REQUEST) }
+pub fn derive_response_key(master: &[u8; 32]) -> Zeroizing<[u8; 32]> { hkdf_label(master, LABEL_RESPONSE) }
+pub fn derive_response_mac_key_v2(master: &[u8; 32]) -> Zeroizing<[u8; 32]> { hkdf_label(master, LABEL_RESPONSE_MAC) }
+
+/// v1 response MAC key: HKDF(enc_key, "alterion-response-mac"), no salt.
+#[cfg(feature = "legacy_envelope")]
+fn derive_response_mac_key_v1(enc_key: &[u8; 32]) -> Zeroizing<[u8; 32]> { hkdf_label(enc_key, b"alterion-response-mac") }
+
+fn put_len_prefixed(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+/// Associated data under which `kx` is sealed in v2. Covers everything an attacker could
+/// otherwise rewrite on a captured packet, `ts` above all.
+pub fn kx_aad(key_id: &str, client_pk: &[u8], ts: i64, ctx: &str) -> Vec<u8> {
+    let mut out = AAD_KX.to_vec();
+    put_len_prefixed(&mut out, key_id.as_bytes());
+    put_len_prefixed(&mut out, client_pk);
+    out.extend_from_slice(&ts.to_be_bytes());
+    put_len_prefixed(&mut out, ctx.as_bytes());
+    out
+}
+
+/// Associated data under which `data` is sealed in v2. Includes `kx`, so a body and a wrapped
+/// key from two different packets cannot be combined.
+pub fn request_aad(key_id: &str, client_pk: &[u8], kx: &[u8], ts: i64, ctx: &str) -> Vec<u8> {
+    let mut out = AAD_REQUEST.to_vec();
+    put_len_prefixed(&mut out, key_id.as_bytes());
+    put_len_prefixed(&mut out, client_pk);
+    put_len_prefixed(&mut out, kx);
+    out.extend_from_slice(&ts.to_be_bytes());
+    put_len_prefixed(&mut out, ctx.as_bytes());
+    out
+}
+
+/// Associated data of stream frame number `seq` (counting from 1).
+pub fn stream_frame_aad(seq: u64) -> Vec<u8> {
+    let mut out = AAD_STREAM.to_vec();
+    out.extend_from_slice(&seq.to_be_bytes());
+    out
 }
 
 /// Outgoing encrypted request packet produced by [`build_request_packet`].
 ///
 /// `data` holds the AES-256-GCM ciphertext. `kx` is the session key material encrypted under the
 /// ECDH-derived wrap key; the server recovers it via ECDH to decrypt `data`. `client_pk` is the
-/// ephemeral X25519 public key. Integrity is guaranteed by the AES-GCM tags on both fields.
+/// ephemeral X25519 public key. `v` is [`ENVELOPE_V2`], or absent on a legacy packet. `ctx`
+/// is an optional request context (`"METHOD /path"`) the server compares against the request
+/// it actually arrived on; empty means unbound.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
     pub data:      ByteBuf,
@@ -102,17 +190,37 @@ pub struct Request {
     pub client_pk: ByteBuf,
     pub key_id:    String,
     pub ts:        i64,
+    #[serde(default)]
+    pub v:         u8,
+    #[serde(default)]
+    pub ctx:       String,
 }
+
+/// Byte-exact legacy envelope, emitted only by [`build_request_packet_v1`].
+#[cfg(feature = "legacy_envelope")]
+#[derive(Serialize)]
+struct RequestV1 {
+    data:      ByteBuf,
+    kx:        ByteBuf,
+    client_pk: ByteBuf,
+    key_id:    String,
+    ts:        i64,
+}
+
+fn is_legacy(v: &u8) -> bool { *v == ENVELOPE_LEGACY }
 
 /// Encrypted response packet produced by [`build_signed_response_raw`].
 ///
 /// `payload` is the AES-256-GCM-encrypted response body. `hmac` is HMAC-SHA256 over the
-/// ciphertext, keyed with a mac key derived from `enc_key` — verified by the client before
-/// decrypting via [`decode_response_packet`].
+/// ciphertext (v2: over `aad || ciphertext`), keyed with a mac key derived from `enc_key`, and
+/// verified by the client before decrypting via [`decode_response_packet`]. `v` is absent on a
+/// legacy response so old clients see exactly the bytes they always did.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Response {
     pub payload: ByteBuf,
     pub hmac:    ByteBuf,
+    #[serde(default, skip_serializing_if = "is_legacy")]
+    pub v:       u8,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -125,11 +233,22 @@ pub enum SerializerError {
     Compress(String),
     #[error("decompress error: {0}")]
     Decompress(String),
+    #[error("decompressed payload exceeds size limit")]
+    TooLarge,
+    /// The packet parsed but its timestamp is outside the window. Carries no skew on purpose.
+    #[error("timestamp out of window")]
+    TimestampOutOfWindow,
+    #[error("unsupported envelope version")]
+    UnsupportedVersion(u8),
+    /// Any key unwrap, tag or MAC failure. Deliberately one variant for every stage.
+    #[error("authentication failed")]
+    Authentication,
 }
 
 impl From<SerializerError> for actix_web::Error {
     fn from(e: SerializerError) -> Self {
-        actix_web::error::ErrorInternalServerError(e.to_string())
+        tracing::debug!(error = %e, "alterion-encrypt: serializer error");
+        actix_web::error::ErrorInternalServerError("request processing failed")
     }
 }
 
@@ -145,6 +264,19 @@ pub fn deserialize<T: DeserializeOwned>(data: &[u8]) -> Result<T, SerializerErro
         .map_err(|e| SerializerError::Deserialize(e.to_string()))
 }
 
+/// Like [`deserialize`] but refuses trailing bytes. Envelopes are decoded with this so a
+/// packet is exactly one MessagePack value and nothing else; fields with defaults could
+/// otherwise be silently shed by a damaged map header.
+fn deserialize_exact<T: DeserializeOwned>(data: &[u8]) -> Result<T, SerializerError> {
+    let mut de = rmp_serde::Deserializer::new(std::io::Cursor::new(data));
+    let value = T::deserialize(&mut de)
+        .map_err(|e| SerializerError::Deserialize(e.to_string()))?;
+    if de.position() != data.len() as u64 {
+        return Err(SerializerError::Deserialize("trailing bytes after packet".into()));
+    }
+    Ok(value)
+}
+
 /// Deflate-compresses `data` and returns the compressed bytes.
 pub fn compress(data: &[u8]) -> Result<Vec<u8>, SerializerError> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
@@ -154,7 +286,8 @@ pub fn compress(data: &[u8]) -> Result<Vec<u8>, SerializerError> {
         .map_err(|e: std::io::Error| SerializerError::Compress(e.to_string()))
 }
 
-/// Deflate-decompresses `data`, rejecting output that exceeds `max_size` bytes.
+/// Deflate-decompresses `data`, rejecting output that exceeds `max_size` bytes with
+/// [`SerializerError::TooLarge`].
 ///
 /// Pass [`MAX_DECOMPRESSED_SIZE`] for the standard limit, or a deployment-specific value
 /// when called from the [`crate::interceptor::Interceptor`].
@@ -167,34 +300,79 @@ pub fn decompress(data: &[u8], max_size: usize) -> Result<Vec<u8>, SerializerErr
         .read_to_end(&mut out)
         .map_err(|e: std::io::Error| SerializerError::Decompress(e.to_string()))?;
     if out.len() > max_size {
-        return Err(SerializerError::Decompress(
-            "decompressed payload exceeds size limit".into(),
-        ));
+        return Err(SerializerError::TooLarge);
     }
     Ok(out)
 }
 
+fn now_unix() -> Result<i64, SerializerError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| SerializerError::Serialize(format!("system clock error: {e}")))
+        .map(|d| d.as_secs() as i64)
+}
+
 /// Deserialises and timestamp-validates a [`Request`].
 ///
-/// Returns an error if `ts` deviates more than ±30 seconds from the server clock.
-/// After this succeeds, call [`derive_wrap_key`] via ECDH to unwrap the AES key and decrypt.
+/// Returns [`SerializerError::Deserialize`] when the bytes are not a packet at all,
+/// [`SerializerError::UnsupportedVersion`] for a `v` this build does not know, and
+/// [`SerializerError::TimestampOutOfWindow`] when `ts` deviates more than
+/// [`REPLAY_WINDOW_SECS`] from the server clock. A legacy packet (`v` absent) is returned with
+/// `v == ENVELOPE_LEGACY`; the caller decides whether to accept it.
 pub fn deserialize_packet(data: &[u8]) -> Result<Request, SerializerError> {
-    let packet = deserialize::<Request>(data)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| SerializerError::Deserialize(format!("system clock error: {e}")))?
-        .as_secs() as i64;
-    if (packet.ts - now).abs() > REPLAY_WINDOW_SECS {
-        return Err(SerializerError::Deserialize(
-            format!("timestamp out of window: skew={}s", packet.ts - now)
-        ));
+    let packet = deserialize_exact::<Request>(data)?;
+    if packet.v != ENVELOPE_LEGACY && packet.v != ENVELOPE_V2 {
+        return Err(SerializerError::UnsupportedVersion(packet.v));
+    }
+    if (packet.ts - now_unix()?).abs() > REPLAY_WINDOW_SECS {
+        return Err(SerializerError::TimestampOutOfWindow);
     }
     Ok(packet)
 }
 
+/// Server side: recovers the client's `enc_key` from `kx` under the ECDH wrap key.
+///
+/// For a v2 packet the unwrap is bound to `key_id`, `client_pk`, `ts` and `ctx`, so any of them
+/// having been rewritten since the client sealed the packet fails here. Legacy packets are only
+/// opened when the `legacy_envelope` feature is on.
+pub fn unwrap_session_key(packet: &Request, wrap_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, SerializerError> {
+    let bytes = match packet.v {
+        ENVELOPE_V2 => {
+            let aad = kx_aad(&packet.key_id, &packet.client_pk, packet.ts, &packet.ctx);
+            aes_decrypt_aad(&packet.kx, wrap_key, &aad)
+        }
+        #[cfg(feature = "legacy_envelope")]
+        ENVELOPE_LEGACY => aes_decrypt(&packet.kx, wrap_key),
+        other => return Err(SerializerError::UnsupportedVersion(other)),
+    }
+    .map_err(|_| SerializerError::Authentication)?;
+    let bytes = Zeroizing::new(bytes);
+    let mut key = Zeroizing::new([0u8; 32]);
+    if bytes.len() != 32 {
+        return Err(SerializerError::Authentication);
+    }
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
+/// Server side: decrypts `data` with the session key from [`unwrap_session_key`]. Returns the
+/// plaintext the client packed (msgpack `ByteBuf` of deflate-compressed JSON).
+pub fn open_request_data(packet: &Request, enc_key: &[u8; 32]) -> Result<Vec<u8>, SerializerError> {
+    match packet.v {
+        ENVELOPE_V2 => {
+            let aad = request_aad(&packet.key_id, &packet.client_pk, &packet.kx, packet.ts, &packet.ctx);
+            let req_key = derive_request_key(enc_key);
+            aes_decrypt_aad(&packet.data, &req_key, &aad)
+        }
+        #[cfg(feature = "legacy_envelope")]
+        ENVELOPE_LEGACY => aes_decrypt(&packet.data, enc_key),
+        other => return Err(SerializerError::UnsupportedVersion(other)),
+    }
+    .map_err(|_| SerializerError::Authentication)
+}
 
 /// Decodes a request payload from AES-decrypted bytes:
-/// msgpack decode → deflate decompress → JSON deserialise.
+/// msgpack decode -> deflate decompress -> JSON deserialise.
 pub fn decode_request_payload<T: DeserializeOwned>(
     decrypted_data: &[u8],
 ) -> Result<T, SerializerError> {
@@ -214,9 +392,92 @@ pub fn build_signed_response<T: Serialize>(
     build_signed_response_raw(&json_bytes, enc_key)
 }
 
-/// Builds a signed response from raw JSON bytes:
-/// deflate compress → msgpack → AES-256-GCM (enc_key) → HMAC-SHA256 (mac_key derived from enc_key) → `Response` → msgpack.
+/// Builds a v2 signed response from raw JSON bytes:
+/// deflate compress -> msgpack -> AES-256-GCM (response key, aad) -> HMAC-SHA256 -> `Response` -> msgpack.
 pub fn build_signed_response_raw(
+    json_bytes: &[u8],
+    enc_key:    &[u8; 32],
+) -> Result<Vec<u8>, SerializerError> {
+    seal_v2(json_bytes, enc_key, RESPONSE_AAD)
+}
+
+/// Builds a response in the envelope version the request arrived with. The interceptor uses
+/// this so a legacy client gets a legacy response and a v2 client a v2 one.
+pub fn build_signed_response_versioned(
+    json_bytes: &[u8],
+    enc_key:    &[u8; 32],
+    version:    u8,
+) -> Result<Vec<u8>, SerializerError> {
+    match version {
+        ENVELOPE_V2 => seal_v2(json_bytes, enc_key, RESPONSE_AAD),
+        #[cfg(feature = "legacy_envelope")]
+        ENVELOPE_LEGACY => build_signed_response_raw_v1(json_bytes, enc_key),
+        other => Err(SerializerError::UnsupportedVersion(other)),
+    }
+}
+
+/// One sealed stream frame (without the u32 length prefix) in the given envelope version.
+/// `fin` marks the last frame of a v2 stream; a v2 client refuses a stream that ends without it.
+pub fn build_stream_frame(
+    seq:     u64,
+    data:    &str,
+    fin:     bool,
+    enc_key: &[u8; 32],
+    version: u8,
+) -> Result<Vec<u8>, SerializerError> {
+    let frame = if fin {
+        serde_json::json!({ "seq": seq, "data": data, "fin": true })
+    } else {
+        serde_json::json!({ "seq": seq, "data": data })
+    };
+    let frame_bytes = serde_json::to_vec(&frame)
+        .map_err(|e| SerializerError::Serialize(e.to_string()))?;
+    match version {
+        ENVELOPE_V2 => seal_v2(&frame_bytes, enc_key, &stream_frame_aad(seq)),
+        #[cfg(feature = "legacy_envelope")]
+        ENVELOPE_LEGACY => build_signed_response_raw_v1(&frame_bytes, enc_key),
+        other => Err(SerializerError::UnsupportedVersion(other)),
+    }
+}
+
+fn seal_v2(json_bytes: &[u8], master: &[u8; 32], aad: &[u8]) -> Result<Vec<u8>, SerializerError> {
+    let compressed = compress(json_bytes)?;
+    let msgpacked  = serialize(&ByteBuf::from(compressed))?;
+    let resp_key   = derive_response_key(master);
+    let encrypted  = aes_encrypt_aad(&msgpacked, &resp_key, aad)
+        .map_err(|e| SerializerError::Serialize(e.to_string()))?;
+    let mac_key    = derive_response_mac_key_v2(master);
+    let mut signed = aad.to_vec();
+    signed.extend_from_slice(&encrypted);
+    let sig        = hmac::sign(&signed, mac_key.as_ref());
+    serialize(&Response {
+        payload: ByteBuf::from(encrypted),
+        hmac:    ByteBuf::from(sig),
+        v:       ENVELOPE_V2,
+    })
+}
+
+fn open_v2(data: &[u8], master: &[u8; 32], aad: &[u8]) -> Result<Vec<u8>, SerializerError> {
+    let signed: Response = deserialize_exact(data)?;
+    if signed.v != ENVELOPE_V2 {
+        return Err(SerializerError::Authentication);
+    }
+    let mac_key = derive_response_mac_key_v2(master);
+    let mut macd = aad.to_vec();
+    macd.extend_from_slice(&signed.payload);
+    if !hmac::verify(&macd, mac_key.as_ref(), &signed.hmac) {
+        return Err(SerializerError::Authentication);
+    }
+    let resp_key  = derive_response_key(master);
+    let decrypted = aes_decrypt_aad(&signed.payload, &resp_key, aad)
+        .map_err(|_| SerializerError::Authentication)?;
+    let compressed: ByteBuf = deserialize(&decrypted)?;
+    decompress(&compressed, MAX_DECOMPRESSED_SIZE)
+}
+
+/// Legacy response: AES-GCM under `enc_key` directly, HMAC over the ciphertext, no `v` field.
+#[cfg(feature = "legacy_envelope")]
+pub fn build_signed_response_raw_v1(
     json_bytes: &[u8],
     enc_key:    &[u8; 32],
 ) -> Result<Vec<u8>, SerializerError> {
@@ -224,35 +485,104 @@ pub fn build_signed_response_raw(
     let msgpacked  = serialize(&ByteBuf::from(compressed))?;
     let encrypted  = aes_encrypt(&msgpacked, enc_key)
         .map_err(|e| SerializerError::Serialize(e.to_string()))?;
-    let mac_key    = derive_response_mac_key(enc_key);
-    let sig        = hmac::sign(&encrypted, &mac_key);
-    let response   = Response {
+    let mac_key    = derive_response_mac_key_v1(enc_key);
+    let sig        = hmac::sign(&encrypted, mac_key.as_ref());
+    serialize(&Response {
         payload: ByteBuf::from(encrypted),
         hmac:    ByteBuf::from(sig),
-    };
-    serialize(&response)
+        v:       ENVELOPE_LEGACY,
+    })
 }
 
-/// Builds an encrypted request packet ready to send to the server.
+fn build_request_inner<T: Serialize>(
+    value:     &T,
+    server_pk: &[u8; 32],
+    key_id:    String,
+    ctx:       &str,
+) -> Result<(Vec<u8>, [u8; 32]), SerializerError> {
+    let json_bytes = serde_json::to_vec(value)
+        .map_err(|e| SerializerError::Serialize(e.to_string()))?;
+    let compressed = compress(&json_bytes)?;
+    let msgpacked  = serialize(&ByteBuf::from(compressed))?;
+
+    let mut enc_key = [0u8; 32];
+    OsRng.fill_bytes(&mut enc_key);
+
+    let client_sk       = EphemeralSecret::random_from_rng(OsRng);
+    let client_pk       = X25519PublicKey::from(&client_sk);
+    let server_pub      = X25519PublicKey::from(*server_pk);
+    let shared          = client_sk.diffie_hellman(&server_pub);
+    let client_pk_bytes = client_pk.to_bytes();
+    let wrap_key        = derive_wrap_key(shared.as_bytes(), &client_pk_bytes, server_pk);
+    let ts              = now_unix()?;
+
+    let kx = aes_encrypt_aad(&enc_key, &wrap_key, &kx_aad(&key_id, &client_pk_bytes, ts, ctx))
+        .map_err(|e| SerializerError::Serialize(e.to_string()))?;
+    let req_key   = derive_request_key(&enc_key);
+    let encrypted = aes_encrypt_aad(
+        &msgpacked, &req_key,
+        &request_aad(&key_id, &client_pk_bytes, &kx, ts, ctx),
+    ).map_err(|e| SerializerError::Serialize(e.to_string()))?;
+
+    let packet = Request {
+        data:      ByteBuf::from(encrypted),
+        kx:        ByteBuf::from(kx),
+        client_pk: ByteBuf::from(client_pk_bytes.to_vec()),
+        key_id,
+        ts,
+        v:         ENVELOPE_V2,
+        ctx:       ctx.to_owned(),
+    };
+    Ok((serialize(&packet)?, enc_key))
+}
+
+/// Builds a v2 encrypted request packet ready to send to the server.
 ///
-/// ## Pipeline
-/// `T` → JSON → deflate compress → msgpack (`ByteBuf`) → AES-256-GCM (random `enc_key`) →
-/// ECDH-wrap `enc_key` → [`Request`] → msgpack
-///
-/// A fresh random AES-256 key is generated per call and used to encrypt the payload. An ephemeral
-/// X25519 keypair is generated, ECDH is performed against `server_pk`, and the AES key is wrapped
-/// with the HKDF-derived wrap key so only the server can recover it. Integrity of both the payload
-/// and the wrapped key is guaranteed by the AES-GCM authentication tags.
+/// A fresh random AES-256 key is generated per call. An ephemeral X25519 keypair is generated,
+/// ECDH is performed against `server_pk`, and the AES key is wrapped with the HKDF-derived wrap
+/// key so only the server can recover it. The `kx` tag covers `key_id`, `client_pk` and `ts`;
+/// the `data` tag additionally covers `kx`.
 ///
 /// # Arguments
-/// * `value`     – Any `serde::Serialize` payload.
-/// * `server_pk` – Server's 32-byte X25519 public key (from the server's key endpoint).
-/// * `key_id`    – Key identifier returned alongside the server's public key.
+/// * `value`     - Any `serde::Serialize` payload.
+/// * `server_pk` - Server's 32-byte X25519 public key (from the server's key endpoint).
+/// * `key_id`    - Key identifier returned alongside the server's public key.
 ///
 /// # Returns
-/// `(wire_bytes, enc_key)` — store `enc_key` client-side indexed by request ID and pass it to
-/// [`decode_response_packet`] when the server's reply arrives.
+/// `(wire_bytes, enc_key)`: keep `enc_key` client-side indexed by request ID and pass it to
+/// [`decode_response_packet`] when the server's reply arrives. It is returned bare by contract;
+/// the caller owns wiping it.
 pub fn build_request_packet<T: Serialize>(
+    value:     &T,
+    server_pk: &[u8; 32],
+    key_id:    String,
+) -> Result<(Vec<u8>, [u8; 32]), SerializerError> {
+    build_request_inner(value, server_pk, key_id, "")
+}
+
+/// Same as [`build_request_packet`] but binds the packet to the request it will travel on.
+/// `ctx` is `"METHOD /path"`, e.g. `"POST /api/thing"`; the server refuses the packet on any
+/// other method or path.
+pub fn build_request_packet_with_context<T: Serialize>(
+    value:     &T,
+    server_pk: &[u8; 32],
+    key_id:    String,
+    ctx:       &str,
+) -> Result<(Vec<u8>, [u8; 32]), SerializerError> {
+    build_request_inner(value, server_pk, key_id, ctx)
+}
+
+/// The exact context string the server derives from an incoming request.
+pub fn request_context(method: &str, path: &str) -> String {
+    format!("{method} {path}")
+}
+
+/// Builds a LEGACY (v1) request packet: no `v`, no AAD, body under `enc_key` directly.
+///
+/// Exists so the migration can be tested from this crate. It must not be used by new clients:
+/// nothing in a v1 packet authenticates `ts`.
+#[cfg(feature = "legacy_envelope")]
+pub fn build_request_packet_v1<T: Serialize>(
     value:     &T,
     server_pk: &[u8; 32],
     key_id:    String,
@@ -264,7 +594,6 @@ pub fn build_request_packet<T: Serialize>(
 
     let mut enc_key = [0u8; 32];
     OsRng.fill_bytes(&mut enc_key);
-
     let encrypted = aes_encrypt(&msgpacked, &enc_key)
         .map_err(|e| SerializerError::Serialize(e.to_string()))?;
 
@@ -273,51 +602,64 @@ pub fn build_request_packet<T: Serialize>(
     let server_pub      = X25519PublicKey::from(*server_pk);
     let shared          = client_sk.diffie_hellman(&server_pub);
     let client_pk_bytes = client_pk.to_bytes();
-
-    let wrap_key    = derive_wrap_key(shared.as_bytes(), &client_pk_bytes, server_pk);
+    let wrap_key        = derive_wrap_key(shared.as_bytes(), &client_pk_bytes, server_pk);
     let kx = aes_encrypt(&enc_key, &wrap_key)
         .map_err(|e| SerializerError::Serialize(e.to_string()))?;
 
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| SerializerError::Serialize(format!("system clock error: {e}")))?
-        .as_secs() as i64;
-
-    let packet = Request {
+    let packet = RequestV1 {
         data:      ByteBuf::from(encrypted),
         kx:        ByteBuf::from(kx),
         client_pk: ByteBuf::from(client_pk_bytes.to_vec()),
         key_id,
-        ts,
+        ts:        now_unix()?,
     };
-    let wire_bytes = serialize(&packet)?;
-
-    Ok((wire_bytes, enc_key))
+    Ok((serialize(&packet)?, enc_key))
 }
 
-/// Decodes and verifies a server [`Response`] using the AES key returned by [`build_request_packet`].
+/// Decodes and verifies a v2 server [`Response`] using the AES key returned by [`build_request_packet`].
 ///
-/// ## Pipeline
-/// msgpack → [`Response`] → HMAC-SHA256 verify (enc_key) → AES-256-GCM decrypt → msgpack →
-/// deflate decompress → JSON → `T`
+/// Pipeline: msgpack -> [`Response`] -> HMAC-SHA256 verify -> AES-256-GCM decrypt (response key,
+/// aad `"alterion-resp-v2"`) -> msgpack -> deflate decompress -> JSON -> `T`.
 ///
 /// Returns `Err` if the HMAC is invalid, decryption fails, or deserialization fails.
 pub fn decode_response_packet<T: DeserializeOwned>(
     data:    &[u8],
     enc_key: &[u8; 32],
 ) -> Result<T, SerializerError> {
-    let signed:  Response = deserialize(data)?;
-    let mac_key = derive_response_mac_key(enc_key);
+    let json_bytes = open_v2(data, enc_key, RESPONSE_AAD)?;
+    serde_json::from_slice(&json_bytes)
+        .map_err(|e| SerializerError::Deserialize(e.to_string()))
+}
 
-    if !hmac::verify(signed.payload.as_ref(), &mac_key, signed.hmac.as_ref()) {
-        return Err(SerializerError::Deserialize("response HMAC invalid".into()));
+/// Decodes one v2 stream frame. `seq` is the frame number the client EXPECTS (previous + 1);
+/// a frame sealed under any other number fails to open, so reordering is caught by the tag
+/// before the JSON is even parsed.
+pub fn decode_stream_frame<T: DeserializeOwned>(
+    data:    &[u8],
+    enc_key: &[u8; 32],
+    seq:     u64,
+) -> Result<T, SerializerError> {
+    let json_bytes = open_v2(data, enc_key, &stream_frame_aad(seq))?;
+    serde_json::from_slice(&json_bytes)
+        .map_err(|e| SerializerError::Deserialize(e.to_string()))
+}
+
+/// Decodes a LEGACY (v1) response. Kept for clients that still talk to a server which has
+/// not been upgraded; new code uses [`decode_response_packet`].
+#[cfg(feature = "legacy_envelope")]
+pub fn decode_response_packet_v1<T: DeserializeOwned>(
+    data:    &[u8],
+    enc_key: &[u8; 32],
+) -> Result<T, SerializerError> {
+    let signed:  Response = deserialize_exact(data)?;
+    let mac_key = derive_response_mac_key_v1(enc_key);
+    if !hmac::verify(signed.payload.as_ref(), mac_key.as_ref(), signed.hmac.as_ref()) {
+        return Err(SerializerError::Authentication);
     }
-
-    let decrypted        = aes_decrypt(signed.payload.as_ref(), enc_key)
-        .map_err(|e| SerializerError::Deserialize(e.to_string()))?;
+    let decrypted           = aes_decrypt(signed.payload.as_ref(), enc_key)
+        .map_err(|_| SerializerError::Authentication)?;
     let compressed: ByteBuf = deserialize(&decrypted)?;
-    let json_bytes       = decompress(&compressed, MAX_DECOMPRESSED_SIZE)?;
-
+    let json_bytes          = decompress(&compressed, MAX_DECOMPRESSED_SIZE)?;
     serde_json::from_slice(&json_bytes)
         .map_err(|e| SerializerError::Deserialize(e.to_string()))
 }
@@ -326,7 +668,6 @@ pub fn decode_response_packet<T: DeserializeOwned>(
 mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
-    use crate::tools::crypt::aes_decrypt;
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct TestPayload { id: u32, name: String, flag: bool }
@@ -335,10 +676,33 @@ mod tests {
 
     fn test_enc_key() -> [u8; 32] { [0x42u8; 32] }
 
+    struct Server { sk: x25519_dalek::StaticSecret, pk: [u8; 32] }
+    fn server() -> Server {
+        let sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let pk = X25519PublicKey::from(&sk).to_bytes();
+        Server { sk, pk }
+    }
+    /// What the interceptor does after ECDH, in one place.
+    fn server_open(s: &Server, wire: &[u8]) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>, Request), SerializerError> {
+        let packet = deserialize_packet(wire)?;
+        let cpk: [u8; 32] = packet.client_pk.as_ref().try_into().unwrap();
+        let shared = s.sk.diffie_hellman(&X25519PublicKey::from(cpk));
+        let wrap   = derive_wrap_key(shared.as_bytes(), &cpk, &s.pk);
+        let key    = unwrap_session_key(&packet, &wrap)?;
+        let plain  = open_request_data(&packet, &key)?;
+        Ok((plain, key, packet))
+    }
+
     #[test]
     fn compress_decompress_roundtrip() {
         let data = b"hello alterion enc pipeline payload";
         assert_eq!(decompress(&compress(data).unwrap(), MAX_DECOMPRESSED_SIZE).unwrap(), data);
+    }
+
+    #[test]
+    fn decompress_reports_oversize_distinctly() {
+        let big = vec![0u8; 4096];
+        assert!(matches!(decompress(&compress(&big).unwrap(), 1024), Err(SerializerError::TooLarge)));
     }
 
     #[test]
@@ -362,20 +726,21 @@ mod tests {
     }
 
     #[test]
+    fn v2_key_schedule_is_separated() {
+        let m = test_enc_key();
+        assert_ne!(derive_request_key(&m), derive_response_key(&m));
+        assert_ne!(derive_response_key(&m), derive_response_mac_key_v2(&m));
+        assert_ne!(*derive_request_key(&m), m);
+    }
+
+    #[test]
     fn build_signed_response_roundtrip() {
         let enc_key = test_enc_key();
-        let payload = sample();
-        let bytes   = build_signed_response(&payload, &enc_key).unwrap();
+        let bytes   = build_signed_response(&sample(), &enc_key).unwrap();
         let signed: Response = deserialize(&bytes).unwrap();
-
-        let mac_key = derive_response_mac_key(&enc_key);
-        assert_eq!(signed.hmac.as_ref(), hmac::sign(&signed.payload, &mac_key).as_slice());
-
-        let decrypted: Vec<u8>   = aes_decrypt(&signed.payload, &enc_key).unwrap();
-        let compressed: ByteBuf  = deserialize(&decrypted).unwrap();
-        let json_bytes           = decompress(&compressed, MAX_DECOMPRESSED_SIZE).unwrap();
-        let decoded: TestPayload = serde_json::from_slice(&json_bytes).unwrap();
-        assert_eq!(payload, decoded);
+        assert_eq!(signed.v, ENVELOPE_V2);
+        let decoded: TestPayload = decode_response_packet(&bytes, &enc_key).unwrap();
+        assert_eq!(decoded, sample());
     }
 
     #[test]
@@ -383,36 +748,137 @@ mod tests {
         assert!(decompress(b"not compressed", MAX_DECOMPRESSED_SIZE).is_err());
     }
 
-    /// Full client→server→client round trip with actual ephemeral ECDH and AES key wrapping.
-    /// Mirrors the steps the interceptor performs on the server side.
+    /// Full v2 client -> server -> client round trip with actual ephemeral ECDH and key wrapping.
     #[test]
-    fn request_response_full_roundtrip() {
-        let server_sk       = EphemeralSecret::random_from_rng(OsRng);
-        let server_pk       = X25519PublicKey::from(&server_sk);
-        let server_pk_bytes: [u8; 32] = server_pk.to_bytes();
-
-        let (wire, client_enc_key) =
-            build_request_packet(&sample(), &server_pk_bytes, "test-key".to_string()).unwrap();
-
-        let packet: Request           = deserialize(&wire).unwrap();
-        let client_pk_bytes: [u8; 32] = packet.client_pk.as_ref().try_into().unwrap();
-        let client_pub                = X25519PublicKey::from(client_pk_bytes);
-        let shared                    = server_sk.diffie_hellman(&client_pub);
-        let wrap_key                  = derive_wrap_key(shared.as_bytes(), &client_pk_bytes, &server_pk_bytes);
-
-        let enc_key_bytes             = aes_decrypt(packet.kx.as_ref(), &wrap_key).unwrap();
-        let srv_enc_key: [u8; 32]     = enc_key_bytes.as_slice().try_into().unwrap();
-        assert_eq!(client_enc_key, srv_enc_key);
-
-        let decrypted: TestPayload = decode_request_payload(
-            &aes_decrypt(packet.data.as_ref(), &srv_enc_key).unwrap()
-        ).unwrap();
+    fn v2_request_response_full_roundtrip() {
+        let s = server();
+        let (wire, client_key) = build_request_packet(&sample(), &s.pk, "test-key".into()).unwrap();
+        let (plain, srv_key, packet) = server_open(&s, &wire).unwrap();
+        assert_eq!(packet.v, ENVELOPE_V2);
+        assert_eq!(client_key, *srv_key);
+        let decrypted: TestPayload = decode_request_payload(&plain).unwrap();
         assert_eq!(decrypted, sample());
 
-        let response_bytes = build_signed_response(&sample(), &srv_enc_key).unwrap();
-        let decoded: TestPayload =
-            decode_response_packet(&response_bytes, &client_enc_key).unwrap();
+        let response = build_signed_response_versioned(
+            &serde_json::to_vec(&sample()).unwrap(), &srv_key, packet.v,
+        ).unwrap();
+        let decoded: TestPayload = decode_response_packet(&response, &client_key).unwrap();
         assert_eq!(decoded, sample());
+    }
+
+    /// ATTACK (CJ-01): rewrite `ts` on a captured v2 packet. Must fail at the unwrap.
+    #[test]
+    fn v2_rewritten_timestamp_is_refused() {
+        let s = server();
+        let (wire, _) = build_request_packet(&sample(), &s.pk, "k".into()).unwrap();
+        let mut packet: Request = deserialize(&wire).unwrap();
+        packet.ts += 5;
+        let rewritten = serialize(&packet).unwrap();
+        assert!(matches!(server_open(&s, &rewritten), Err(SerializerError::Authentication)));
+
+        // And the same for key_id and ctx.
+        let mut p2: Request = deserialize(&wire).unwrap();
+        p2.key_id = "other".into();
+        assert!(server_open(&s, &serialize(&p2).unwrap()).is_err());
+        let mut p3: Request = deserialize(&wire).unwrap();
+        p3.ctx = "POST /elsewhere".into();
+        assert!(server_open(&s, &serialize(&p3).unwrap()).is_err());
+    }
+
+    /// ATTACK (CJ-02): combine the `kx` of one packet with the `data` of another.
+    #[test]
+    fn v2_kx_and_data_from_different_packets_cannot_be_combined() {
+        let s = server();
+        let (w1, _) = build_request_packet(&sample(), &s.pk, "k".into()).unwrap();
+        let (w2, _) = build_request_packet(&sample(), &s.pk, "k".into()).unwrap();
+        let p1: Request = deserialize(&w1).unwrap();
+        let mut p2: Request = deserialize(&w2).unwrap();
+        p2.data = p1.data;
+        assert!(server_open(&s, &serialize(&p2).unwrap()).is_err());
+    }
+
+    /// ATTACK (CJ-02): feed a captured response `payload` back as the `data` of a request.
+    #[test]
+    fn v2_response_cannot_be_reflected_as_a_request_body() {
+        let s = server();
+        let (wire, key) = build_request_packet(&sample(), &s.pk, "k".into()).unwrap();
+        let response = build_signed_response(&sample(), &key).unwrap();
+        let r: Response = deserialize(&response).unwrap();
+        let mut p: Request = deserialize(&wire).unwrap();
+        p.data = r.payload;
+        assert!(server_open(&s, &serialize(&p).unwrap()).is_err());
+    }
+
+    /// ATTACK (CJ-02): present a request `data` field to the client as a response.
+    #[test]
+    fn v2_request_body_cannot_be_presented_as_a_response() {
+        let s = server();
+        let (wire, key) = build_request_packet(&sample(), &s.pk, "k".into()).unwrap();
+        let p: Request = deserialize(&wire).unwrap();
+        let mac_key = derive_response_mac_key_v2(&key);
+        let mut macd = RESPONSE_AAD.to_vec();
+        macd.extend_from_slice(&p.data);
+        let forged = serialize(&Response {
+            hmac: ByteBuf::from(hmac::sign(&macd, mac_key.as_ref())),
+            payload: p.data,
+            v: ENVELOPE_V2,
+        }).unwrap();
+        assert!(decode_response_packet::<TestPayload>(&forged, &key).is_err());
+    }
+
+    /// ATTACK (CJ-02): a stream frame opens only at its own sequence number, and never as a
+    /// whole response.
+    #[test]
+    fn v2_stream_frames_are_bound_to_their_sequence_number() {
+        let key = test_enc_key();
+        let f2 = build_stream_frame(2, "two", false, &key, ENVELOPE_V2).unwrap();
+        assert!(decode_stream_frame::<serde_json::Value>(&f2, &key, 2).is_ok());
+        assert!(decode_stream_frame::<serde_json::Value>(&f2, &key, 1).is_err());
+        assert!(decode_stream_frame::<serde_json::Value>(&f2, &key, 3).is_err());
+        assert!(decode_response_packet::<serde_json::Value>(&f2, &key).is_err());
+        let whole = build_signed_response(&sample(), &key).unwrap();
+        assert!(decode_stream_frame::<serde_json::Value>(&whole, &key, 1).is_err());
+    }
+
+    #[test]
+    fn v2_fin_frame_carries_the_marker() {
+        let key = test_enc_key();
+        let f = build_stream_frame(3, "", true, &key, ENVELOPE_V2).unwrap();
+        let v: serde_json::Value = decode_stream_frame(&f, &key, 3).unwrap();
+        assert_eq!(v["fin"], serde_json::json!(true));
+        assert_eq!(v["seq"], serde_json::json!(3));
+    }
+
+    #[test]
+    fn trailing_bytes_after_a_packet_are_refused() {
+        let s = server();
+        let (mut wire, _) = build_request_packet(&sample(), &s.pk, "k".into()).unwrap();
+        assert!(deserialize_packet(&wire).is_ok());
+        wire.push(0xC0);
+        assert!(matches!(deserialize_packet(&wire), Err(SerializerError::Deserialize(_))));
+    }
+
+    #[test]
+    fn unknown_envelope_version_is_refused() {
+        let s = server();
+        let (wire, _) = build_request_packet(&sample(), &s.pk, "k".into()).unwrap();
+        let mut p: Request = deserialize(&wire).unwrap();
+        p.v = 7;
+        assert!(matches!(
+            deserialize_packet(&serialize(&p).unwrap()),
+            Err(SerializerError::UnsupportedVersion(7))
+        ));
+    }
+
+    #[test]
+    fn stale_timestamp_is_refused_without_skew_detail() {
+        let s = server();
+        let (wire, _) = build_request_packet(&sample(), &s.pk, "k".into()).unwrap();
+        let mut p: Request = deserialize(&wire).unwrap();
+        p.ts -= REPLAY_WINDOW_SECS + 1;
+        let e = deserialize_packet(&serialize(&p).unwrap()).unwrap_err();
+        assert!(matches!(e, SerializerError::TimestampOutOfWindow));
+        assert!(!e.to_string().contains("skew"));
     }
 
     #[test]
@@ -430,5 +896,48 @@ mod tests {
         let bytes     = build_signed_response(&sample(), &enc_key).unwrap();
         let wrong_key = [0x00u8; 32];
         assert!(decode_response_packet::<TestPayload>(&bytes, &wrong_key).is_err());
+    }
+
+    /// LEGACY: a v1 packet (as every deployed 1.4.0 browser client still sends) is accepted and
+    /// answered with a byte-compatible v1 response.
+    #[cfg(feature = "legacy_envelope")]
+    #[test]
+    fn legacy_v1_request_and_response_still_round_trip() {
+        let s = server();
+        let (wire, client_key) = build_request_packet_v1(&sample(), &s.pk, "test-key".into()).unwrap();
+        // The legacy encoder emits no `v` or `ctx`.
+        let raw: rmpv::Value = rmpv::decode::read_value(&mut &wire[..]).unwrap();
+        let keys: Vec<String> = raw.as_map().unwrap().iter().map(|(k, _)| k.as_str().unwrap().to_owned()).collect();
+        assert_eq!(keys, ["data", "kx", "client_pk", "key_id", "ts"]);
+
+        let (plain, srv_key, packet) = server_open(&s, &wire).unwrap();
+        assert_eq!(packet.v, ENVELOPE_LEGACY);
+        assert_eq!(client_key, *srv_key);
+        let decrypted: TestPayload = decode_request_payload(&plain).unwrap();
+        assert_eq!(decrypted, sample());
+
+        let response = build_signed_response_versioned(
+            &serde_json::to_vec(&sample()).unwrap(), &srv_key, packet.v,
+        ).unwrap();
+        let r: rmpv::Value = rmpv::decode::read_value(&mut &response[..]).unwrap();
+        let keys: Vec<String> = r.as_map().unwrap().iter().map(|(k, _)| k.as_str().unwrap().to_owned()).collect();
+        assert_eq!(keys, ["payload", "hmac"], "a legacy response must not grow a field");
+        let decoded: TestPayload = decode_response_packet_v1(&response, &client_key).unwrap();
+        assert_eq!(decoded, sample());
+        // A legacy response is not a v2 response.
+        assert!(decode_response_packet::<TestPayload>(&response, &client_key).is_err());
+    }
+
+    /// LEGACY, pinned on purpose: a v1 packet with a rewritten `ts` still opens, because nothing
+    /// in v1 authenticates it. This is the gap that makes `accept_legacy_envelope` something to
+    /// turn OFF once clients have moved; the replay store is the only control while it is on.
+    #[cfg(feature = "legacy_envelope")]
+    #[test]
+    fn legacy_v1_rewritten_timestamp_is_not_detected_by_the_envelope() {
+        let s = server();
+        let (wire, _) = build_request_packet_v1(&sample(), &s.pk, "k".into()).unwrap();
+        let mut p: Request = deserialize(&wire).unwrap();
+        p.ts += 5;
+        assert!(server_open(&s, &serialize(&p).unwrap()).is_ok());
     }
 }

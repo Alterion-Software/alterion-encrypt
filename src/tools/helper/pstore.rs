@@ -8,10 +8,10 @@
 //! passwords.
 //!
 //! ## Backends
-//! - **Default (Linux)** — backed by the kernel keyring via [`keyutils`]. No D-Bus or Secret
+//! - **Default (Linux)**: backed by the kernel keyring via [`keyutils`]. No D-Bus or Secret
 //!   Service daemon required; works on any kernel ≥ 2.6.10.
-//! - **Windows** (`features = ["win64"]`) — backed by Windows Credential Manager via [`keyring`].
-//! - **File** (set the `ALTERION_PEPPER_DIR` env var) — reads/writes one file per key in that
+//! - **Windows** (`features = ["win64"]`): backed by Windows Credential Manager via [`keyring`].
+//! - **File** (set the `ALTERION_PEPPER_DIR` env var): reads/writes one file per key in that
 //!   directory instead of the keyring. For containers, where the default Docker seccomp
 //!   profile blocks the keyring syscalls (`keyctl`/`add_key`/`request_key`). Feed the
 //!   directory from an out-of-band encrypted store (e.g. SOPS+age) unsealed to a tmpfs mount.
@@ -26,7 +26,7 @@
 //!
 //! ## Pepper rotation
 //! Call [`rotate_pepper`] to generate a new pepper at `current_version + 1` and advance the
-//! version pointer. Old pepper versions are **not deleted** — [`verify_password`](crate::tools::crypt::verify_password)
+//! version pointer. Old pepper versions are **not deleted**: [`verify_password`](crate::tools::crypt::verify_password)
 //! accepts a `pepper_version` argument so existing hashes remain verifiable indefinitely.
 //! Re-hash on next successful login to migrate users to the new pepper.
 
@@ -42,7 +42,7 @@ pub enum PstoreError {
     KeystoreError(String),
     #[error("invalid pepper encoding")]
     InvalidEncoding,
-    #[error("invalid pepper length — expected 32 bytes")]
+    #[error("invalid pepper length: expected 32 bytes")]
     InvalidLength,
 }
 
@@ -112,7 +112,7 @@ fn keyring_set(key: &str, value: &str) -> Result<(), PstoreError> {
 // request_key), so in a container the pepper is read from files in `ALTERION_PEPPER_DIR`
 // (one file per key name, lowercase-hex contents). The durable source is an out-of-band
 // encrypted store (SOPS+age) unsealed to a tmpfs dir and bind-mounted read-only. When the
-// env var is unset, the OS keyring backend above is used (unchanged default — the website
+// env var is unset, the OS keyring backend above is used (unchanged default: the website
 // and panel are unaffected).
 
 const PEPPER_DIR_ENV: &str = "ALTERION_PEPPER_DIR";
@@ -128,7 +128,7 @@ fn file_get(dir: &str, key: &str) -> Result<Option<String>, PstoreError> {
 
 fn file_set(dir: &str, key: &str, value: &str) -> Result<(), PstoreError> {
     let path = std::path::Path::new(dir).join(key);
-    // On a read-only mount this fails loudly — which is correct: a missing pepper must NOT
+    // On a read-only mount this fails loudly, which is correct: a missing pepper must NOT
     // be silently regenerated (that's the bug that breaks every existing hash on restart).
     std::fs::write(&path, value).map_err(|e| PstoreError::KeystoreError(e.to_string()))
 }
@@ -170,7 +170,7 @@ fn set_current_version(version: i32) -> Result<(), PstoreError> {
 ///
 /// This is the function [`crate::tools::crypt::hash_password`] calls. The returned `version` must
 /// be persisted alongside the password hash so the correct pepper can be fetched at verify time.
-pub fn get_current_pepper() -> Result<([u8; 32], i32), PstoreError> {
+pub fn get_current_pepper() -> Result<(Zeroizing<[u8; 32]>, i32), PstoreError> {
     let version = read_current_version()?;
     get_pepper(version).map(|p| (p, version))
 }
@@ -178,40 +178,41 @@ pub fn get_current_pepper() -> Result<([u8; 32], i32), PstoreError> {
 /// Retrieves the pepper at `version` from the keystore, generating and persisting it if absent.
 ///
 /// Called by [`crate::tools::crypt::verify_password`] with the version stored at hash time.
-/// Old versions are kept indefinitely — rotation does not delete them.
-pub fn get_pepper(version: i32) -> Result<[u8; 32], PstoreError> {
+/// Old versions are kept indefinitely: rotation does not delete them.
+pub fn get_pepper(version: i32) -> Result<Zeroizing<[u8; 32]>, PstoreError> {
     match store_get(&key_name(version))? {
         Some(hex_str) => {
+            let hex_str = Zeroizing::new(hex_str);
             let raw = Zeroizing::new(
-                hex::decode(&hex_str).map_err(|_| PstoreError::InvalidEncoding)?
+                hex::decode(hex_str.as_bytes()).map_err(|_| PstoreError::InvalidEncoding)?
             );
             if raw.len() != 32 { return Err(PstoreError::InvalidLength); }
-            let mut out = [0u8; 32];
+            let mut out = Zeroizing::new([0u8; 32]);
             out.copy_from_slice(&raw);
             Ok(out)
         }
         None => {
             let pepper = generate_pepper();
-            store_set(&key_name(version), &hex::encode(&pepper))?;
+            store_set(&key_name(version), &Zeroizing::new(hex::encode(pepper.as_ref())))?;
             Ok(pepper)
         }
     }
 }
 
-fn generate_pepper() -> [u8; 32] {
-    rand::random()
+fn generate_pepper() -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(rand::random())
 }
 
 /// Rotates to a new pepper: generates 32 random bytes, stores them at `current_version + 1`,
 /// advances the version pointer, and returns the new version number.
 ///
-/// Existing hashes are **not invalidated** — they still reference their original version, which
+/// Existing hashes are **not invalidated**: they still reference their original version, which
 /// remains in the keyring. To fully migrate, re-hash users' passwords on their next successful
 /// login using [`crate::tools::crypt::hash_password`] (which will pick up the new active version).
 pub fn rotate_pepper() -> Result<i32, PstoreError> {
     let current     = read_current_version()?;
     let new_version = current + 1;
-    store_set(&key_name(new_version), &hex::encode(&generate_pepper()))?;
+    store_set(&key_name(new_version), &Zeroizing::new(hex::encode(generate_pepper().as_ref())))?;
     set_current_version(new_version)?;
     Ok(new_version)
 }
