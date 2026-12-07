@@ -9,9 +9,9 @@
 //!
 //! | Layer | Crate path | Responsibility |
 //! |-------|-----------|----------------|
-//! | Key management | `alterion-ecdh` (re-exported) | Rotating X25519 key store, ephemeral handshakes |
+//! | Key management | `alterion-ecdh` (re-exported) | Rotating X-Wing (X25519 + ML-KEM-768) key store, ephemeral handshakes, hybrid Ed25519 + ML-DSA-65 identity |
 //! | Crypto primitives | `tools::crypt` | AES-256-GCM encrypt/decrypt, Argon2id password hashing, pepper store |
-//! | Wire format | `tools::serializer` | JSON → deflate → msgpack → AES-GCM → ECDH wrap → [`Request`](tools::serializer::Request) |
+//! | Wire format | `tools::serializer` | JSON → deflate → msgpack → AES-GCM → X-Wing KEM wrap → [`Request`](tools::serializer::Request) |
 //! | Middleware | `interceptor` | Actix-web [`Transform`](actix_web::dev::Transform) that applies the pipeline transparently |
 //!
 //! ## Security properties
@@ -21,10 +21,14 @@
 //!   because the key is deleted on first use. The STATIC path ([`get_current_public_key`]) has
 //!   no forward secrecy: the server side is a rotating static key that lives for
 //!   `interval + 300` seconds, and whoever obtains it can decrypt every captured request made
-//!   to it in that window. Only the client's X25519 key is ephemeral there.
+//!   to it in that window. Only the client's encapsulation is ephemeral there.
 //! - **Payload confidentiality.** AES-256-GCM with a randomly-generated per-request key; the key
-//!   itself is wrapped with the ECDH-derived wrap key so only the server can recover it.
-//! - **Envelope authenticity (v2).** The wrapped key's tag covers `key_id`, `client_pk`, `ts`
+//!   itself is wrapped with the KEM-derived wrap key so only the server can recover it.
+//! - **Post-quantum key exchange (v3).** The wrap key comes from X-Wing (X25519 + ML-KEM-768),
+//!   secure while EITHER half holds, so recorded traffic survives a later break of elliptic
+//!   curves. v2 and legacy envelopes (X25519 only) are accepted until
+//!   `Interceptor::require_post_quantum` is set.
+//! - **Envelope authenticity (v2, v3).** The wrapped key's tag covers `key_id`, the key exchange bytes (`kem_ct` or `client_pk`), `ts`
 //!   and the optional request context; the body's tag covers those plus `kx`. A captured packet
 //!   cannot have its timestamp, key id or route rewritten.
 //! - **Direction separation (v2).** Request, response and stream-frame keys are derived from the
@@ -43,7 +47,7 @@
 //!
 //! The primary entry point is [`interceptor::Interceptor`]: mount it as an Actix-web middleware
 //! and every encrypted request is transparently decrypted, and every response re-encrypted,
-//! using the X25519 ECDH + AES-256-GCM + HMAC-SHA256 pipeline.
+//! using the X-Wing KEM + AES-256-GCM + HMAC-SHA256 pipeline.
 //!
 //! ## Example
 //!
@@ -64,7 +68,7 @@
 //!
 //! #[actix_web::main]
 //! async fn main() -> std::io::Result<()> {
-//!     // Rotate ECDH keys every hour; keep the previous key live for 5 minutes.
+//!     // Rotate X-Wing keys every hour; keep the previous key live for 5 minutes.
 //!     let store = init_key_store(3600);
 //!     let hs    = init_handshake_store();
 //!     start_rotation(store.clone(), 3600, hs.clone());
@@ -81,13 +85,18 @@
 //! ```
 
 pub mod interceptor;
+pub mod key_endpoints;
 pub mod tools;
 
 pub use alterion_ecdh::{
-    KeyStore, KeyEntry, EcdhError, HandshakeStore,
+    KeyStore, KeyEntry, EcdhError, HandshakeStore, ServedKey,
     init_key_store, init_handshake_store, init_handshake_raw,
     start_rotation, get_current_public_key, get_current_public_key_raw,
-    ecdh, init_handshake, ecdh_ephemeral, prune_handshakes,
-    IdentityKey, SignedServedKey, verify_served_key,
+    decapsulate, decapsulate_ephemeral, decapsulate_ephemeral_with,
+    ecdh, init_handshake, ecdh_ephemeral, ecdh_ephemeral_with, prune_handshakes,
+    IdentityKey, IdentityError, SignedServedKey, verify_served_key, verify_served_key_legacy,
     get_current_public_key_signed, init_handshake_signed,
+    XWING_PK_LEN, XWING_CT_LEN, IDENTITY_PK_LEN, IDENTITY_SIG_LEN,
 };
+pub use tools::helper::pstore::load_or_generate_identity;
+pub use key_endpoints::KeyEndpoints;

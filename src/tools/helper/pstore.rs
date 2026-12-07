@@ -130,7 +130,17 @@ fn file_set(dir: &str, key: &str, value: &str) -> Result<(), PstoreError> {
     let path = std::path::Path::new(dir).join(key);
     // On a read-only mount this fails loudly, which is correct: a missing pepper must NOT
     // be silently regenerated (that's the bug that breaks every existing hash on restart).
-    std::fs::write(&path, value).map_err(|e| PstoreError::KeystoreError(e.to_string()))
+    // Owner-only from the moment the file exists: these are long-lived secrets, and the
+    // default mode would leave them readable by every local user.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).map_err(|e| PstoreError::KeystoreError(e.to_string()))?;
+    std::io::Write::write_all(&mut file, value.as_bytes()).map_err(|e| PstoreError::KeystoreError(e.to_string()))
 }
 
 // ── Backend dispatch ─────────────────────────────────────────────────────────
@@ -215,4 +225,84 @@ pub fn rotate_pepper() -> Result<i32, PstoreError> {
     store_set(&key_name(new_version), &Zeroizing::new(hex::encode(generate_pepper().as_ref())))?;
     set_current_version(new_version)?;
     Ok(new_version)
+}
+
+// ── Server identity key ─────────────────────────────────────────────────────
+
+const IDENTITY_KEY_NAME: &str = "alterion_identity_v1";
+
+/// Loads the server's hybrid (Ed25519 + ML-DSA-65) identity key from the secret store, creating
+/// and storing a fresh one the first time.
+///
+/// The identity signs every served public key, so clients that hold its public half can tell a
+/// genuine key from a substituted one. It uses the same backend as the pepper: the kernel
+/// keyring by default, Windows Credential Manager with `win64`, or one file in
+/// `ALTERION_PEPPER_DIR` (named `alterion_identity_v1`, 128 hex characters).
+///
+/// The identity must OUTLIVE restarts: a client that pinned the public key refuses a server
+/// that comes back with a different one. The kernel user keyring does not survive a reboot, so
+/// a deployment that pins the key on clients should use the file backend, fed from the same
+/// durable store as the pepper. On a read-only `ALTERION_PEPPER_DIR` without the file this
+/// returns an error instead of running with an identity that would be gone on the next start.
+///
+/// A stored value that does not decode is an error, never a reason to regenerate.
+pub fn load_or_generate_identity() -> Result<alterion_ecdh::IdentityKey, PstoreError> {
+    load_or_generate_identity_with(store_get, store_set)
+}
+
+fn load_or_generate_identity_with(
+    get: impl Fn(&str) -> Result<Option<String>, PstoreError>,
+    set: impl Fn(&str, &str) -> Result<(), PstoreError>,
+) -> Result<alterion_ecdh::IdentityKey, PstoreError> {
+    use alterion_ecdh::{IdentityKey, IDENTITY_SEED_LEN};
+
+    if let Some(stored) = get(IDENTITY_KEY_NAME)? {
+        let stored = Zeroizing::new(stored);
+        let bytes  = Zeroizing::new(hex::decode(stored.trim()).map_err(|_| PstoreError::InvalidEncoding)?);
+        let seed: &[u8; IDENTITY_SEED_LEN] = bytes.as_slice().try_into().map_err(|_| PstoreError::InvalidLength)?;
+        return IdentityKey::from_bytes(seed).map_err(|_| PstoreError::InvalidEncoding);
+    }
+
+    let identity = IdentityKey::generate();
+    set(IDENTITY_KEY_NAME, &Zeroizing::new(hex::encode(identity.to_bytes().as_ref())))?;
+    tracing::info!(
+        identity_public_key = %identity.public_key_b64(),
+        "alterion-encrypt: generated a new server identity key; give this public key to clients that verify served keys"
+    );
+    Ok(identity)
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    /// Drives the file backend directly, so the process-wide `ALTERION_PEPPER_DIR` that the
+    /// pepper tests depend on is never touched.
+    #[test]
+    fn the_identity_is_created_once_then_reloaded_and_a_corrupt_one_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("alterion-identity-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let load_or_generate_identity = || load_or_generate_identity_with(|k| file_get(d, k), |k, v| file_set(d, k, v));
+
+        let first  = load_or_generate_identity().unwrap();
+        let second = load_or_generate_identity().unwrap();
+        assert_eq!(first.public_key_bytes(), second.public_key_bytes());
+        let stored = std::fs::read_to_string(dir.join(IDENTITY_KEY_NAME)).unwrap();
+        assert_eq!(stored.trim().len(), 128);
+
+        std::fs::write(dir.join(IDENTITY_KEY_NAME), "not hex").unwrap();
+        assert!(matches!(load_or_generate_identity(), Err(PstoreError::InvalidEncoding)));
+        std::fs::write(dir.join(IDENTITY_KEY_NAME), "abcd").unwrap();
+        assert!(matches!(load_or_generate_identity(), Err(PstoreError::InvalidLength)));
+        assert_eq!(std::fs::read_to_string(dir.join(IDENTITY_KEY_NAME)).unwrap(), "abcd", "a corrupt identity was overwritten");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(IDENTITY_KEY_NAME)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the identity file is readable by other users");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

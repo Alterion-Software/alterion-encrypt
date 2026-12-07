@@ -14,9 +14,9 @@
 [![Actix-web](https://img.shields.io/badge/Actix--web-4-green?style=flat)](https://actix.rs/)
 [![AES-256-GCM](https://img.shields.io/badge/AES--256--GCM-Encrypted-blue?style=flat)](https://docs.rs/aes-gcm)
 [![GitHub](https://img.shields.io/badge/GitHub-Alterion--Software-181717?style=flat&logo=github&logoColor=white)](https://github.com/Alterion-Software)
-[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/1.10.0)](https://badge.socket.dev/cargo/package/alterion-encrypt/1.10.0)
+[![Socket Badge](https://badge.socket.dev/cargo/package/alterion-encrypt/2.0.0)](https://badge.socket.dev/cargo/package/alterion-encrypt/2.0.0)
 
-_A full end-to-end encryption pipeline for Actix-web — X25519 ECDH key exchange, AES-256-GCM session encryption, Argon2id password hashing, and a MessagePack + Deflate request/response pipeline, all behind a single middleware._
+_A full end-to-end encryption pipeline for Actix-web: hybrid post-quantum key exchange (X-Wing: X25519 + ML-KEM-768), AES-256-GCM session encryption, Argon2id password hashing, and a MessagePack + Deflate request/response pipeline, all behind a single middleware._
 
 > **JavaScript/TypeScript client?** See [alterion-encrypt-js](https://github.com/Alterion-Software/alterion-encrypt-js) — the framework-agnostic JS counterpart implementing the same wire protocol.
 
@@ -29,24 +29,28 @@ _A full end-to-end encryption pipeline for Actix-web — X25519 ECDH key exchang
 Each request from the client is packaged as a `Request`:
 
 ```
-Client → Request { v: 2, data: AES-256-GCM ciphertext, kx, client_pk: ephemeral X25519, key_id, ts, ctx }
+Client → Request { v: 3, data: AES-256-GCM ciphertext, kx, kem_ct: X-Wing ciphertext, key_id, ts, ctx }
 ```
 
-This is the **v2 envelope** (alterion-encrypt 1.10 / JS 1.5). The `kx` tag covers `key_id`,
-`client_pk`, `ts` and `ctx`; the `data` tag covers those plus `kx`. Request, response and stream
-frames use three keys derived from the session key with distinct HKDF labels. The legacy v1
-envelope (no `v`, no associated data) is still decoded while the `legacy_envelope` feature is on
-and `Interceptor::accept_legacy_envelope` is `true`, both of which are the default for this
-release. See **Envelope versions** below for the rollout order.
+This is the **v3 envelope** (alterion-encrypt 2.0), the post-quantum one. The key exchange is
+X-Wing (draft-connolly-cfrg-xwing-kem-06): X25519 and ML-KEM-768 combined, so the session key
+stays secret as long as EITHER holds. Traffic recorded today stays confidential even against an
+attacker who later breaks elliptic curves, by quantum computer or otherwise. The `kx` tag covers
+`key_id`, `kem_ct`, `ts` and `ctx`; the `data` tag covers those plus `kx`. Request, response and
+stream frames use three keys derived from the session key with distinct HKDF labels.
+
+The pre-quantum v2 envelope (X25519 only) and the legacy v1 envelope are still decoded during the
+migration; `Interceptor::require_post_quantum` refuses both. See **Envelope versions** below for
+the rollout order.
 
 The `Interceptor` middleware:
 
-1. **Decrypts the request** — performs X25519 ECDH with the client's ephemeral key, derives a `wrap_key` via HKDF-SHA256, uses it to unwrap the client's randomly-generated `enc_key` from `kx`, then AES-GCM-decrypts the payload. The raw bytes are injected into request extensions as `DecryptedBody` for your handlers to read.
-2. **Encrypts the response** — re-encrypts the JSON response body with the **same** `enc_key` the client generated. A separate HMAC key is derived from `enc_key` via HKDF and used to sign the ciphertext. The response is `Response { payload, hmac }` — no second ECDH round-trip is needed.
+1. **Decrypts the request**: decapsulates the client's X-Wing ciphertext (X25519 ECDH for v2), derives a `wrap_key` via HKDF-SHA256, uses it to unwrap the client's randomly-generated `enc_key` from `kx`, then AES-GCM-decrypts the payload. The raw bytes are injected into request extensions as `DecryptedBody` for your handlers to read.
+2. **Encrypts the response**: re-encrypts the JSON response body with the **same** `enc_key` the client generated. A separate HMAC key is derived from `enc_key` via HKDF and used to sign the ciphertext. The response is `Response { payload, hmac }`, so no second key exchange round-trip is needed.
 
 `build_request_packet` and `decode_response_packet` in `tools::serializer` implement the matching client-side pipeline so Rust clients can participate in the same exchange without re-implementing the protocol.
 
-The X25519 key pair rotates automatically on a configurable interval with a 300-second grace window so in-flight requests using the previous key still succeed. Every key, the current one included, is refused once its lifetime (`interval + 300` s) has passed, so a deployment that never starts rotation fails closed instead of serving one key forever.
+The X-Wing key pair rotates automatically on a configurable interval with a 300-second grace window so in-flight requests using the previous key still succeed. Every key, the current one included, is refused once its lifetime (`interval + 300` s) has passed, so a deployment that never starts rotation fails closed instead of serving one key forever.
 
 > **Forward secrecy applies to the handshake path only.** A request built against a single-use
 > `hs_` key (`init_handshake`) cannot be decrypted after the fact. The static rotating key has
@@ -77,8 +81,8 @@ alterion_encrypt
 
 ```toml
 [dependencies]
-alterion-encrypt = "1.10"
-alterion-ecdh    = "0.3"
+alterion-encrypt = "2.0"
+alterion-ecdh    = "2.0"
 ```
 
 ### 2. Initialise the key store and mount the interceptor
@@ -90,7 +94,7 @@ use actix_web::{web, App, HttpServer};
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    // Rotate X25519 keys every hour; keep the previous key live for 5 minutes.
+    // Rotate X-Wing keys every hour; keep the previous key live for 5 minutes.
     let store = init_key_store(3600);
     let hs    = init_handshake_store();
     start_rotation(store.clone(), 3600, hs.clone());
@@ -206,20 +210,22 @@ async fn example_handler(req: HttpRequest) -> HttpResponse {
 
 ```rust
 use actix_web::{get, web, HttpResponse};
-use alterion_encrypt::{KeyStore, get_current_public_key};
+use alterion_encrypt::{KeyStore, IdentityKey, get_current_public_key_signed};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 #[get("/api/pubkey")]
 async fn public_key_handler(
-    store: web::Data<Arc<RwLock<KeyStore>>>,
+    store:    web::Data<Arc<RwLock<KeyStore>>>,
+    identity: web::Data<IdentityKey>,
 ) -> HttpResponse {
-    let (key_id, public_key_b64) = get_current_public_key(&store).await;
-    HttpResponse::Ok().json(serde_json::json!({ "key_id": key_id, "public_key": public_key_b64 }))
+    HttpResponse::Ok().json(get_current_public_key_signed(&store, &identity).await)
 }
 ```
 
-The `public_key` is a base64-encoded 32-byte X25519 public key for the client to use in ECDH.
+`xwing_public_key` is the base64 1216-byte X-Wing public key a v3 client encapsulates to, and
+`pq_sig` is the hybrid signature over it. `public_key` / `sig` are the X25519 half and its
+Ed25519-only signature, kept for v2 clients until they move.
 
 ---
 
@@ -227,10 +233,11 @@ The `public_key` is a base64-encoded 32-byte X25519 public key for the client to
 
 | Function | Description |
 |---|---|
-| `init_key_store(interval_secs)` | Generates the initial X25519 key pair and wraps it in an `Arc<RwLock<KeyStore>>` |
-| `start_rotation(store, interval_secs)` | Spawns a background task that rotates the key every `interval_secs` seconds |
-| `get_current_public_key(store)` | Returns `(key_id, base64_public_key)` for the active key |
-| `ecdh(store, key_id, client_pk)` | Performs X25519 ECDH, returns `(shared_secret, server_pk_bytes)` |
+| `init_key_store(interval_secs)` | Generates the initial X-Wing key pair and wraps it in an `Arc<RwLock<KeyStore>>` |
+| `start_rotation(store, interval_secs, hs)` | Spawns background tasks that rotate the key every `interval_secs` seconds and prune handshakes |
+| `get_current_public_key_raw(store)` | Returns a `ServedKey` (key id, X-Wing and X25519 public keys, expiry) for the active key |
+| `decapsulate(store, key_id, kem_ct)` | X-Wing decapsulation, returns `(shared_secret, server_xwing_pk)` |
+| `ecdh(store, key_id, client_pk)` | X25519 only, for v2 clients during the migration. Not quantum-safe |
 
 The grace window is fixed at **300 seconds**, measured from the moment of rotation: the previous key remains valid for 5 minutes after it is retired, however long it waited pre-warmed in `next`. The current key is also checked against its own `expires_at` (`interval + 300` s from activation).
 
@@ -238,9 +245,14 @@ The grace window is fixed at **300 seconds**, measured from the moment of rotati
 
 ### Signed served keys (optional)
 
-`IdentityKey` (Ed25519) signs each served key as `server_pk || key_id || u64le(expiry)`;
-`get_current_public_key_signed` and `init_handshake_signed` return `{ key_id, public_key, expiry, sig }`,
-which the JS `alterion-auth` key loader verifies when `setServerIdentityKey` is configured. On a
+`IdentityKey` is hybrid Ed25519 + ML-DSA-65 and signs each served key as
+`"alterion-served-key-v2\0" || xwing_pk || u64le(expiry) || key_id`. A signature is valid only
+when BOTH halves verify, so it survives an elliptic curve break: without that, an attacker who can
+forge Ed25519 could swap in their own X-Wing key and ML-KEM would protect nothing.
+`get_current_public_key_signed` and `init_handshake_signed` return
+`{ key_id, public_key, expiry, sig, xwing_public_key, pq_sig }`, which the JS `alterion-auth` key
+loader verifies when `setServerIdentityKey` is configured. Upgrade a 1.x identity with
+`IdentityKey::upgrade_from_ed25519(&old_seed)` so pinned Ed25519 keys keep verifying `sig`. On a
 web client this is a mitigation against a poisoned key endpoint, not a second trust anchor: the
 identity public key reaches the browser over the same TLS origin as the bundle.
 
@@ -248,16 +260,61 @@ identity public key reaches the browser over the same TLS origin as the bundle.
 
 ## Envelope versions
 
-| | v1 (legacy) | v2 |
-|---|---|---|
-| Emitted by | JS `alterion-encrypt` <= 1.4, Rust <= 1.9 | JS >= 1.5, Rust >= 1.10 |
-| `ts`, `key_id`, `client_pk`, `ctx` authenticated | no | yes (AAD of `kx` and `data`) |
-| Request / response / stream keys | one `enc_key` | HKDF labels `alterion-v2-request`, `-response`, `-response-mac` |
-| Stream end marker | none | final frame `{"fin": true}` |
-| Server accepts | while `legacy_envelope` feature on and `accept_legacy_envelope = true` | always |
+| | v1 (legacy) | v2 (pre-quantum) | v3 (post-quantum) |
+|---|---|---|---|
+| Emitted by | JS `alterion-encrypt` <= 1.4, Rust <= 1.9 | JS >= 1.5, Rust 1.10 (`build_request_packet_v2` in 2.0) | Rust >= 2.0 |
+| Key exchange | X25519 | X25519 | X-Wing (X25519 + ML-KEM-768) |
+| Safe against a later elliptic curve break | no | no | yes |
+| `ts`, `key_id`, key exchange bytes, `ctx` authenticated | no | yes (AAD of `kx` and `data`) | yes |
+| Request / response / stream keys | one `enc_key` | HKDF labels `alterion-v2-request`, `-response`, `-response-mac` | same as v2 |
+| Stream end marker | none | final frame `{"fin": true}` | same as v2 |
+| Server accepts | while `legacy_envelope` feature on, `accept_legacy_envelope = true` and `require_post_quantum = false` | while `require_post_quantum = false` | always |
 
-Rollout: publish the crates, deploy every server with legacy accepted (default), ship the JS
-client, then set `accept_legacy_envelope = false` (or build with `default-features = false`).
+Post-quantum rollout: publish both crates at 2.0, deploy every server (v2 and legacy still
+accepted by default, with a startup warning), ship the JS client that sends v3 and verifies
+`pq_sig`, then set `require_post_quantum = true`. Until that last step, anything a v2 or v1 client
+sends can be recorded now and decrypted by whoever breaks X25519 later.
+
+Legacy rollout (unchanged): set `accept_legacy_envelope = false` (or build with
+`default-features = false`) once no client sends v1.
+
+### Signed keys with an auto-generated identity
+
+`KeyEndpoints::new(store, hs)` loads the server's hybrid identity from the secret store,
+generating it on first start, and signs every key it serves. It also builds the JSON for the
+three key routes, so a host only forwards it:
+
+```rust
+let keys = alterion_encrypt::KeyEndpoints::new(store.clone(), hs.clone());
+// GET  /api/auth/public-key  -> keys.static_key().await
+// POST /api/ecdh/init        -> keys.handshake()   (None = 503)
+// GET  /api/ecdh/identity    -> keys.identity()
+```
+
+- The identity lives where the pepper lives: the kernel keyring by default, or the file
+  `alterion_identity_v1` in `ALTERION_PEPPER_DIR` (written with mode 0600).
+- It must survive restarts once clients pin it. The kernel keyring does not survive a reboot,
+  so a deployment with pinning clients should use `ALTERION_PEPPER_DIR` on durable storage.
+- If the store is unavailable the server still starts and serves unsigned keys, with an error
+  in the log. A stored identity that does not decode is an error, never regenerated.
+- Clients verify with `verifyServedKey` (JS) or `verify_served_key` (Rust) against the identity
+  public key, given to them at BUILD time. `/api/ecdh/identity` is for the operator to copy the
+  key from; a client that fetches its anchor there at run time has verified nothing.
+
+### Hardening in 2.0 (security review 2026-12)
+
+- **A handshake key is consumed only by an authentic packet.** A bare key exchange "succeeds"
+  for any well-formed input, so the interceptor now checks both the `kx` and the body tag before
+  the single-use key is removed. A stranger who learns a pending `hs_` id can no longer burn it
+  with random bytes.
+- **The replay marker is written after the body is authenticated.** A corrupted copy that
+  reaches the server first no longer gets the genuine packet refused as a replay.
+- **The envelope is strict.** Unknown fields are refused, and a packet whose key exchange fields
+  do not match its version gets the uniform 401 and is never passed to a handler as plaintext,
+  even with `require_encrypted = false`.
+- **Timestamps at the integer extremes** are refused without overflow.
+- **Rate limit your key endpoints.** Each handshake costs post-quantum key generation, and the
+  handshake store has a global cap; see the alterion-ecdh README.
 While legacy is accepted, a captured v1 static-key packet can be resent with a fresh `ts` once
 the replay store has forgotten it; the interceptor logs a warning at startup for that reason.
 
@@ -348,23 +405,26 @@ Any Serialize value
   MessagePack encode  ──→  ByteBuf
         │
         ▼
-  Ephemeral X25519 keygen  ──→  ECDH(client_sk, server_pk)  ──→  HKDF-SHA256  ──→  wrap_key
+  X-Wing encapsulate(server_xwing_pk)  ──→  (kem_ct, ss)
+        │                                   ss = SHA3-256(ss_MLKEM | ss_X25519 | ct_X | pk_X | label)
+        ▼
+  HKDF-SHA256(ss, salt = SHA-256(kem_ct | server_xwing_pk), "alterion-wrap-v3")  ──→  wrap_key
         │
         ▼
-  AES-256-GCM wrap enc_key  (wrap_key, aad = key_id | client_pk | ts | ctx)  ──→  kx
+  AES-256-GCM wrap enc_key  (wrap_key, aad = key_id | kem_ct | ts | ctx)  ──→  kx
         │
         ▼
-  AES-256-GCM encrypt  (HKDF(enc_key, "alterion-v2-request"), aad = key_id | client_pk | kx | ts | ctx)
+  AES-256-GCM encrypt  (HKDF(enc_key, "alterion-v2-request"), aad = key_id | kem_ct | kx | ts | ctx)
         │
         ▼
-  Request { v: 2, data, kx, client_pk, key_id, ts, ctx }
+  Request { v: 3, data, kx, kem_ct, key_id, ts, ctx }
         │
         ▼
   MessagePack encode  ──→  wire bytes
 ```
 
 `enc_key` is returned to the caller and must be stored client-side (e.g. keyed by request ID).
-The `kx` lets the server recover `enc_key` via ECDH without it ever appearing in plain
+The `kx` lets the server recover `enc_key` via X-Wing decapsulation without it ever appearing in plain
 text on the wire. The AES-GCM tags on `kx` and `data` cover the envelope fields, so a captured
 packet cannot have its timestamp, key id or route rewritten. `build_request_packet_with_context`
 sets `ctx` to `"METHOD /path"`; the server refuses the packet on any other route.
@@ -394,7 +454,7 @@ Handler returns JSON bytes
 ```
 
 The client uses `enc_key` (retrieved by request ID) to verify the HMAC and decrypt via
-`decode_response_packet`. No second ECDH round-trip is needed. If HMAC verification fails
+`decode_response_packet`. No second key exchange round-trip is needed. If HMAC verification fails
 the response must be discarded.
 
 ---

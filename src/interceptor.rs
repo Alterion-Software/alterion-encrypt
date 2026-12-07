@@ -13,15 +13,15 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::RwLock;
-use alterion_ecdh::{KeyStore, HandshakeStore, ecdh, ecdh_ephemeral};
+use alterion_ecdh::{KeyStore, HandshakeStore, decapsulate, decapsulate_ephemeral_with, ecdh, ecdh_ephemeral_with};
 use redis::aio::ConnectionManager;
 use serde_bytes::ByteBuf;
 use crate::tools::helper::sha2;
 use crate::tools::serializer::{
     deserialize_packet, deserialize, decompress,
-    derive_wrap_key, unwrap_session_key, open_request_data,
+    derive_wrap_key, derive_wrap_key_v3, unwrap_session_key, open_request_data,
     build_signed_response_versioned, build_stream_frame, request_context,
-    SerializerError, ENVELOPE_LEGACY, ENVELOPE_V2,
+    SerializerError, ENVELOPE_LEGACY, ENVELOPE_V3,
     MAX_DECOMPRESSED_SIZE, REPLAY_STORE_TTL_SECS,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -131,7 +131,7 @@ impl RequestSessionKeys {
 }
 
 /// Actix-web middleware that transparently decrypts incoming request bodies and encrypts outgoing
-/// response bodies using the X25519 ECDH + AES-256-GCM + HMAC-SHA256 pipeline.
+/// response bodies using the X-Wing KEM + AES-256-GCM + HMAC-SHA256 pipeline (X25519 for v2).
 ///
 /// # Usage
 ///
@@ -163,9 +163,12 @@ impl RequestSessionKeys {
 /// **Request path** (POST / PUT / PATCH, and GET when `allow_encrypted_get` is `true`):
 /// 1. Collect raw body bytes up to `max_body_bytes`; reject 413 if exceeded.
 /// 2. MessagePack-decode a [`Request`](crate::tools::serializer::Request) and validate timestamp.
-/// 3. ECDH -> wrap key -> AES-GCM unwrap `enc_key` (v2: bound to `key_id`, `client_pk`, `ts`, `ctx`).
-/// 4. Check the replay store (Redis, else in-memory). Fails closed on store error.
-/// 5. AES-256-GCM decrypt payload (v2: bound to the whole envelope).
+/// 3. Key exchange -> wrap key -> AES-GCM unwrap `enc_key`. v3: X-Wing decapsulation of `kem_ct`,
+///    unwrap bound to `key_id`, `kem_ct`, `ts`, `ctx`. v2: X25519, bound to `key_id`, `client_pk`,
+///    `ts`, `ctx`.
+/// 4. AES-256-GCM decrypt payload (v2, v3: bound to the whole envelope). A single-use handshake
+///    key is consumed only once both the `kx` and the body tag have verified.
+/// 5. Check the replay store (Redis, else in-memory). Fails closed on store error.
 /// 6. Preflight decompress against `max_decompressed_bytes`; reject 413 if exceeded.
 /// 7. Inject `DecryptedBody` and `RequestSessionKeys` into request extensions.
 ///
@@ -306,6 +309,13 @@ pub struct Interceptor {
     /// refused; this flag additionally refuses packets that left `ctx` empty. Default: `false`,
     /// because clients bind context one call site at a time.
     pub require_request_context: bool,
+    /// Refuse every envelope that is not post-quantum (v3). With this off, v2 and (if enabled)
+    /// legacy packets are still accepted, and their key exchange is plain X25519: traffic
+    /// recorded from those clients today is readable by whoever breaks elliptic curves later.
+    ///
+    /// Default: `false`, because clients move one release at a time. Turn it on as soon as every
+    /// client sends v3; it overrides `accept_legacy_envelope`.
+    pub require_post_quantum:  bool,
 }
 
 impl Interceptor {
@@ -332,6 +342,7 @@ impl Interceptor {
             require_encrypted:      true,
             accept_legacy_envelope: LEGACY_ENVELOPE_COMPILED,
             require_request_context: false,
+            require_post_quantum:   false,
         }
     }
 }
@@ -381,6 +392,13 @@ where
                  Set accept_legacy_envelope = false once every client sends v2."
             );
         }
+        if !self.require_post_quantum {
+            tracing::warn!(
+                "alterion-encrypt: pre-quantum (v2/legacy) envelopes are accepted. Their X25519 \
+                 key exchange can be recorded now and decrypted once elliptic curves fall. Set \
+                 require_post_quantum = true once every client sends v3."
+            );
+        }
         if !self.require_encrypted {
             tracing::warn!(
                 "alterion-encrypt: require_encrypted is OFF; plaintext bodies pass through to \
@@ -401,6 +419,7 @@ where
             require_encrypted:     self.require_encrypted,
             accept_legacy_envelope: accept_legacy,
             require_request_context: self.require_request_context,
+            require_post_quantum:  self.require_post_quantum,
         }))
     }
 }
@@ -424,6 +443,7 @@ pub struct InterceptorService<S> {
     require_encrypted:     bool,
     accept_legacy_envelope: bool,
     require_request_context: bool,
+    require_post_quantum:  bool,
 }
 
 /// The uniform rejection. `why` goes to the log only.
@@ -457,6 +477,7 @@ where
         let require_encrypted     = self.require_encrypted;
         let accept_legacy         = self.accept_legacy_envelope;
         let require_ctx           = self.require_request_context;
+        let require_pq            = self.require_post_quantum;
 
         Box::pin(async move {
             // Exemption is decided BEFORE the payload is touched. The whole point is that an
@@ -502,10 +523,13 @@ where
                 if !raw.is_empty() {
                     match deserialize_packet(&raw) {
                         Ok(packet) => {
+                            if packet.v != ENVELOPE_V3 && require_pq {
+                                return Err(rejected("pre-quantum envelope not accepted"));
+                            }
                             if packet.v == ENVELOPE_LEGACY && !accept_legacy {
                                 return Err(rejected("legacy envelope not accepted"));
                             }
-                            if packet.v == ENVELOPE_V2 {
+                            if packet.v != ENVELOPE_LEGACY {
                                 // A bound packet must have been built for THIS request. A
                                 // mismatch is a cross-endpoint replay or a client bug; both are
                                 // refused. An unbound packet is allowed unless the operator
@@ -519,29 +543,59 @@ where
                                 }
                             }
 
-                            let client_pk_bytes: [u8; 32] = packet.client_pk.as_ref()
-                                .try_into()
-                                .map_err(|_| rejected("client_pk length"))?;
-
-                            let (shared_secret, server_pk) =
-                                if packet.key_id.starts_with("hs_") {
-                                    ecdh_ephemeral(&handshake_store, &packet.key_id, &client_pk_bytes)
-                                        .await
-                                        .map_err(|e| rejected(&format!("handshake ecdh: {e}")))?
+                            // Recover the session key and open the body under a candidate wrap key.
+                            // BOTH tags must verify before anything is consumed or remembered:
+                            //  - a handshake key is single-use, and a bare key exchange "succeeds"
+                            //    for any well-formed input (ML-KEM rejects implicitly, X25519
+                            //    accepts any non-low-order point), so consuming on the exchange
+                            //    alone would let a stranger burn someone else's pending handshake;
+                            //  - the replay marker must not be written for a packet whose body is
+                            //    not authentic, or a corrupted copy that arrives first would get
+                            //    the genuine packet refused as a replay.
+                            let open = |wrap_key: Zeroizing<[u8; 32]>| -> Option<(Zeroizing<[u8; 32]>, Vec<u8>)> {
+                                let enc_key = unwrap_session_key(&packet, &wrap_key).ok()?;
+                                let plain   = open_request_data(&packet, &enc_key).ok()?;
+                                Some((enc_key, plain))
+                            };
+                            let ephemeral = packet.key_id.starts_with("hs_");
+                            let (enc_key, decrypted) = if packet.v == ENVELOPE_V3 {
+                                if ephemeral {
+                                    decapsulate_ephemeral_with(
+                                        &handshake_store, &packet.key_id, &packet.kem_ct,
+                                        |ss, server_pk| open(derive_wrap_key_v3(ss, &packet.kem_ct, server_pk)),
+                                    )
+                                    .await
+                                    .map_err(|e| rejected(&format!("handshake decapsulate: {e}")))?
                                 } else {
-                                    ecdh(&key_store, &packet.key_id, &client_pk_bytes)
+                                    let (ss, server_pk) = decapsulate(&key_store, &packet.key_id, &packet.kem_ct)
                                         .await
-                                        .map_err(|e| rejected(&format!("static ecdh: {e}")))?
-                                };
-
-                            let wrap_key = derive_wrap_key(&shared_secret, &client_pk_bytes, &server_pk);
-                            drop(shared_secret);
-                            let enc_key = unwrap_session_key(&packet, &wrap_key)
-                                .map_err(|e| rejected(&format!("unwrap: {e}")))?;
-                            drop(wrap_key);
+                                        .map_err(|e| rejected(&format!("static decapsulate: {e}")))?;
+                                    open(derive_wrap_key_v3(&ss, &packet.kem_ct, &server_pk[..]))
+                                        .ok_or_else(|| rejected("unwrap or body tag"))?
+                                }
+                            } else {
+                                let client_pk_bytes: [u8; 32] = packet.client_pk.as_ref()
+                                    .try_into()
+                                    .map_err(|_| rejected("client_pk length"))?;
+                                if ephemeral {
+                                    ecdh_ephemeral_with(
+                                        &handshake_store, &packet.key_id, &client_pk_bytes,
+                                        |ss, server_pk| open(derive_wrap_key(ss, &client_pk_bytes, server_pk)),
+                                    )
+                                    .await
+                                    .map_err(|e| rejected(&format!("handshake ecdh: {e}")))?
+                                } else {
+                                    let (ss, server_pk) = ecdh(&key_store, &packet.key_id, &client_pk_bytes)
+                                        .await
+                                        .map_err(|e| rejected(&format!("static ecdh: {e}")))?;
+                                    open(derive_wrap_key(&ss, &client_pk_bytes, &server_pk))
+                                        .ok_or_else(|| rejected("unwrap or body tag"))?
+                                }
+                            };
 
                             // Keyed on a digest of `kx`: fixed size, and the store never holds
                             // ciphertext. `kx` is unique per packet (random key, random nonce).
+                            // Checked only now that the whole packet is authentic.
                             let kx_hash = sha2::hash(packet.kx.as_ref());
                             if let Some(mut redis) = replay_store {
                                 let seen_key = format!("replay:seen:{}", hex::encode(kx_hash));
@@ -563,9 +617,6 @@ where
                                     return Err(rejected("replay"));
                                 }
                             }
-
-                            let decrypted = open_request_data(&packet, &enc_key)
-                                .map_err(|e| rejected(&format!("body: {e}")))?;
 
                             // From here the bytes are authenticated as the client's own, so a
                             // malformed payload is the client's bug and may be told apart.
@@ -651,7 +702,7 @@ where
                 let mut body = Box::pin(body);
                 let mut seq: u64 = 0;
                 // Once the inner body has ended it is not polled again; polling a finished stream
-                // is unspecified. v2 emits one more frame after it, the end marker.
+                // is unspecified. v2 and v3 emit one more frame after it, the end marker.
                 let mut inner_done = false;
                 let mut fin_sent = false;
                 let stream = futures_util::stream::poll_fn(move |cx| {
@@ -670,7 +721,7 @@ where
                         })
                     };
                     if inner_done {
-                        if version == ENVELOPE_V2 && !fin_sent {
+                        if version != ENVELOPE_LEGACY && !fin_sent {
                             fin_sent = true;
                             seq = seq.saturating_add(1);
                             return match seal(seq, "", true, &enc_key) {
