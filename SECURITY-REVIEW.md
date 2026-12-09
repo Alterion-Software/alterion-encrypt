@@ -2,11 +2,13 @@
 
 ## Status: internal review only
 
-**No independent third party has audited this library.** Everything below was done by the
-project's own maintainers, with automated assistance. An internal review finds the mistakes its
-authors can imagine; it is not a substitute for an external audit, and it should not be read as
-one. If you rely on this library for something that matters, read `SPEC.md` and
-`THREAT-MODEL.md`, run the vectors, and form your own view.
+**No independent third party has audited this library, and no human security specialist has
+reviewed it.** The December 2026 review below was a single read-only pass by an AI model
+(Claude, run as a review agent by the maintainer), and its findings were triaged by the
+maintainer with the same tooling. The author and the reviewer are therefore not independent.
+An internal review finds the mistakes its authors can imagine; it is not a substitute for an
+external audit and should not be described as one. If you rely on this library for something
+that matters, read `SPEC.md` and `THREAT-MODEL.md`, run the vectors, and form your own view.
 
 An external review is wanted. If you are able to do one, the contact is in `SECURITY.md`.
 
@@ -33,36 +35,64 @@ npm test                        # in the alterion-encrypt npm package
 
 ### 2026-11: envelope v2 (released as 1.10.0)
 
-Scope: the request and response envelope, the interceptor, stream sealing.
+No findings log was kept for this round. What follows is reconstructed from the commit that
+closed it (`cf47980` here, `42d265d` in alterion-ecdh, `6f9d9a9` in the npm package) and from
+the tests added with it. Who reviewed, what they were given and what they dismissed is not
+recorded.
 
-| Finding | Resolution |
-| ------- | ---------- |
-| Nothing authenticated the timestamp, so a captured packet could be replayed with a new `ts` once the replay store forgot it | `ts`, `key_id`, the key exchange value and `kx` moved into the associated data. Test: `a_captured_packet_with_a_rewritten_timestamp_is_refused_after_the_store_forgets_it` |
-| One key served both directions, so a response could be sent back as a request | Separate request, response and MAC keys derived by label. Test: `a_response_cannot_be_reflected_back_as_a_request` |
-| A stream could be reordered or cut short without detection | Sequence number in each frame's associated data, and a closing `fin` frame. Tests in `tests/streaming.rs` |
-| Different failures returned different errors | One status and one body for every authenticated-stage refusal. Test: `every_rejection_stage_is_indistinguishable` |
-| Expired keys were still usable in some paths | Expiry checked on every lookup. Test: `an_expired_current_key_is_refused` |
-| Encryption was opportunistic by default | `require_encrypted` on by default. Tests in `tests/interceptor_gating.rs` |
-| Key material lingered in memory | `zeroize` on session, wrap and shared secrets |
+Changes made: the timestamp, key id, key exchange value and `kx` moved into the associated
+data; separate request, response and MAC keys; stream sequence numbers and an end marker; one
+uniform refusal; expiry checked on every lookup; `require_encrypted` on by default; low-order
+and non-contributory X25519 points refused; key material zeroized.
 
-### 2026-12: envelope v3 and served-key signing (released as 2.0.0)
+### 2026-12-05: envelope v3 and the hybrid identity (released as 2.0.0)
 
-Scope: the X-Wing key exchange, the hybrid identity, key endpoints, and a second pass over the
-interceptor.
+**Reviewer.** One AI review agent (Claude), read-only, one pass.
 
-| Finding | Resolution |
-| ------- | ---------- |
-| Key exchange was X25519 only, so recorded traffic falls to a future quantum computer | X-Wing (X25519 + ML-KEM-768) in envelope v3; `require_post_quantum` refuses anything older |
-| Served keys were unauthenticated, or signed with Ed25519 only | Hybrid Ed25519 + ML-DSA-65 signature over the key, its id and its expiry; both halves required. Test: `either_half_alone_is_not_enough` (alterion-ecdh) |
-| Unknown packet fields were ignored, which made the envelope malleable | Unknown fields refused |
-| Anyone who learned a handshake id could cancel it by sending garbage | A handshake key is consumed only after both tags verify. Tests: `a_stranger_cannot_burn_a_pending_v3_handshake_with_garbage`, `a_corrupted_body_does_not_consume_the_handshake` |
-| A forged packet could occupy a replay store entry | The replay store is consulted only after authentication. Test: `a_corrupted_copy_does_not_poison_the_replay_store` |
-| A low-order X25519 point gave a predictable shared secret | Non-contributory exchanges refused on every path. Test: `a_v3_packet_with_a_low_order_x25519_half_is_refused` |
-| Timestamp arithmetic could overflow on attacker-chosen values | Checked subtraction |
-| An exempt path matched as a raw string prefix, so `/api/upload` also exempted `/api/uploadmanifest` | Matching on path segments; empty prefix ignored. Tests in `tests/interceptor_attacks.rs` |
-| A GET with a body skipped enforcement | Refused when `require_encrypted` is on. Test: `a_body_on_a_get_cannot_slip_past_enforcement` |
+**What it covered.** The uncommitted working tree of 2026-12-05 that became 2.0.0 (`fca429a`
+here, `46dba7c` in alterion-ecdh). It was given the full Rust source of both crates, the diff
+against the previous commit, the integration tests, and read access to dependency sources. In
+scope: the X-Wing key exchange (`xwing.rs`), the key and handshake stores (`keystore.rs`), the
+hybrid signature (`identity.rs`), the envelope and key schedule (`serializer.rs`), the
+interceptor, and the AES-GCM helpers.
+
+**What it did not cover.**
+- The JavaScript client. Not in scope at all.
+- `key_endpoints.rs` and the identity key storage (`pstore.rs`), written after the review.
+- Everything in 2.0.1.
+- Any application that uses the library.
+- No fuzzing, no timing measurement, no formal analysis. The reviewer ran the existing unit
+  tests and otherwise worked by reading.
+
+**What it was asked.** A stated threat model (a passive recorder who later breaks elliptic
+curves; an active attacker who can already forge Ed25519; a malicious client; a party holding a
+handshake id that is not theirs) and eight areas: downgrade paths, hybrid correctness, secret
+handling, input validation, the handshake store, replay protection, misuse of the aws-lc-rs
+API, and timing. It was told not to report style, and not to report `require_post_quantum`
+defaulting to off, which is a deliberate migration default.
+
+**Result.** No critical or high finding. Eight findings, each marked by the reviewer as
+confirmed (by reading code or running a test) or plausible:
+
+| # | Severity | Finding | Reviewer status | Disposition |
+| - | -------- | ------- | --------------- | ----------- |
+| 1 | Medium | Well-formed garbage consumed another party's handshake key, because decapsulation succeeds on any input and the key was removed before the tags were checked | Confirmed | Fixed. The key is consumed only after both tags verify. Tests: `a_stranger_cannot_burn_a_pending_v3_handshake_with_garbage`, `a_stranger_cannot_burn_a_pending_handshake_through_the_v2_path` |
+| 2 | Medium | The hybrid signature has no post-quantum trust anchor for a client that receives the identity key over TLS; and a client that falls back to the Ed25519-only signature can be downgraded by stripping fields | Plausible | Partly addressed. The JavaScript client reads only the hybrid signature and never falls back. The trust anchor is a deployment duty (pin the key at build time), documented in `THREAT-MODEL.md` section 4. Open wherever a client is not pinned |
+| 3 | Medium/Low | The handshake endpoint is a cheap lockout (one global cap, no per-client accounting) and a CPU amplifier; the static key was re-signed on every request | Confirmed | Partly addressed. The signed static key is now cached until rotation. No rate limit was built; this is left to the deployer and listed as open below |
+| 4 | Low | The replay marker was written before the body was authenticated, so a corrupted copy arriving first got the genuine packet refused | Confirmed | Fixed. Test: `a_corrupted_copy_does_not_poison_the_replay_store` |
+| 5 | Low | Integer overflow on an attacker-chosen timestamp | Confirmed, not run | Fixed with checked arithmetic |
+| 6 | Low | A comment claimed a uniform refusal that malformed packets did not get; such a packet could reach the handler as plaintext when `require_encrypted` was off | Confirmed | Fixed. Unknown fields refused; malformed packets get the uniform refusal. Test: `a_malformed_packet_is_rejected_uniformly_and_never_passed_through` |
+| 7 | Low | Response time shows whether a static key id is live | Plausible, not measured | Accepted, not fixed. Static key ids are public, and handshake ids are 122-bit random |
+| 8 | Low | Copies of secrets left unwiped: the identity seed on the stack, the client session key returned bare, HKDF internal state, the decrypted body | Confirmed | Partly addressed. The identity seed copy is now wiped. The rest is accepted: the session key is returned bare by contract, and the others are in dependencies or pre-existing |
+
+Nothing was dismissed as wrong. Findings 7 and part of 8 were accepted without a fix, and
+findings 2 and 3 remain partly open.
+
+The fixes were made by the same maintainer tooling and were not re-reviewed by a second party.
 
 ### 2026-12-09: release check for 2.0.1
+
+Not a review. Changes made while preparing the release:
 
 - Added the public vectors and frozen protocol vectors listed above.
 - JavaScript client: packets are now exact-size buffers. Before, the returned view could sit on a
@@ -77,14 +107,14 @@ interceptor.
 These are known and not fixed. Section 3 of `THREAT-MODEL.md` lists what is out of scope by
 design; this list is what is in scope and still open.
 
-1. **No independent audit.** See the top of this file.
+1. **No independent audit, and no review of the JavaScript client.** See the top of this file.
 2. **X-Wing is an IETF draft, not an RFC.** The implementation follows draft 06 and is pinned to
    its vectors. A later draft could change the construction.
 3. **The JavaScript client cannot promise constant time or reliable erasure of secrets.**
 4. **The legacy envelope is still compiled in by default** (`legacy_envelope` feature) for
    migration. It has no authenticated timestamp. Deployments that have finished migrating should
    set `require_post_quantum` and build with `default-features = false`.
-5. **Key endpoints have no built-in rate limit.** Each handshake costs an ML-KEM key generation.
+5. **Key endpoints have no built-in rate limit** (finding 3 of 2026-12-05). Each handshake costs an ML-KEM key generation and two signatures, and the pending-handshake cap is global.
 6. **The private key format differs from the X-Wing draft.** aws-lc-rs cannot expand the draft's
    32-byte seed, so private keys are held in expanded form. They never leave the process, and
    public keys and ciphertexts match the draft exactly.
