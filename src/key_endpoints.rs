@@ -26,7 +26,7 @@ use tokio::sync::RwLock;
 use serde_json::{json, Value};
 use alterion_ecdh::{
     get_current_public_key_raw, get_current_public_key_signed, init_handshake_raw,
-    init_handshake_signed, HandshakeStore, IdentityKey, KeyStore,
+    HandshakeStore, IdentityKey, KeyStore,
 };
 
 /// Shared handle for the key routes. Cheap to clone.
@@ -35,6 +35,18 @@ pub struct KeyEndpoints {
     key_store:       Arc<RwLock<KeyStore>>,
     handshake_store: HandshakeStore,
     identity:        Option<Arc<IdentityKey>>,
+    /// The envelope v4 identity (ECDSA P-384 + ML-DSA-87). Signs the `MLKEM1024-P384` key.
+    cnsa_identity:   Option<Arc<alterion_ecdh::CnsaIdentityKey>>,
+    limiter:         Arc<crate::ratelimit::ClientLimiter>,
+}
+
+/// Why [`KeyEndpoints::handshake_for`] gave no key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeRefused {
+    /// This client is over its per-minute limit. Answer 429.
+    RateLimited,
+    /// The pending-handshake table is full, or key generation failed. Answer 503.
+    AtCapacity,
 }
 
 impl KeyEndpoints {
@@ -42,28 +54,51 @@ impl KeyEndpoints {
     /// ([`load_or_generate_identity`](crate::load_or_generate_identity)), and signs every
     /// served key with it.
     ///
-    /// If the secret store is unavailable the server still starts and serves UNSIGNED keys,
-    /// with an error in the log. Clients that verify signatures then refuse this server, which
-    /// is the safe direction; clients that do not are unaffected.
+    /// # Panics
+    ///
+    /// If the identity cannot be loaded or created. This is deliberate. The identity is the
+    /// root of trust, and the alternative, starting anyway and serving unsigned keys, turns a
+    /// full disk, a wrong environment variable or a damaged file into a silent downgrade: the
+    /// server looks healthy while every client that does not insist on a signature accepts
+    /// whatever key the network hands it. A server that cannot sign should not start. Use
+    /// [`try_new`](Self::try_new) to handle the error yourself, or [`unsigned`](Self::unsigned)
+    /// to run without an identity on purpose.
     pub fn new(key_store: Arc<RwLock<KeyStore>>, handshake_store: HandshakeStore) -> Self {
-        let identity = match crate::load_or_generate_identity() {
-            Ok(id) => {
-                tracing::info!(
-                    identity_public_key = %id.public_key_b64(),
-                    "alterion-encrypt: served keys are signed with the server identity"
-                );
-                Some(Arc::new(id))
-            }
-            Err(e) => {
-                tracing::error!(
-                    "alterion-encrypt: could not load or create the server identity key ({e}); \
-                     served keys will be UNSIGNED. In a container, set ALTERION_PEPPER_DIR to a \
-                     writable, durable directory."
-                );
-                None
-            }
-        };
-        Self { key_store, handshake_store, identity }
+        match Self::try_new(key_store, handshake_store) {
+            Ok(keys) => keys,
+            Err(e) => panic!(
+                "alterion-encrypt: could not load or create the server identity key ({e}). \
+                 Refusing to start and serve unsigned keys. Check the secret store \
+                 (ALTERION_PEPPER_DIR must be a writable, durable directory when set), or call \
+                 KeyEndpoints::unsigned to run without an identity deliberately."
+            ),
+        }
+    }
+
+    /// [`new`](Self::new), returning the error instead of panicking.
+    pub fn try_new(
+        key_store: Arc<RwLock<KeyStore>>,
+        handshake_store: HandshakeStore,
+    ) -> Result<Self, crate::tools::helper::pstore::PstoreError> {
+        let id = crate::load_or_generate_identity()?;
+        tracing::info!(
+            identity_public_key = %id.public_key_b64(),
+            "alterion-encrypt: served keys are signed with the server identity"
+        );
+        let cnsa = crate::tools::helper::pstore::load_or_generate_cnsa_identity()?;
+        tracing::info!(
+            cnsa_identity_public_key = %cnsa.public_key_b64(),
+            "alterion-encrypt: served v4 keys are signed with the CNSA profile identity"
+        );
+        Ok(Self::with_identities(key_store, handshake_store, Some(Arc::new(id)), Some(Arc::new(cnsa))))
+    }
+
+    /// Serves UNSIGNED keys, on purpose. An unsigned key protects against a passive recorder
+    /// only: anyone who can alter traffic can substitute their own key. For development, or for
+    /// a deployment whose clients authenticate the server some other way.
+    pub fn unsigned(key_store: Arc<RwLock<KeyStore>>, handshake_store: HandshakeStore) -> Self {
+        tracing::warn!("alterion-encrypt: served keys are UNSIGNED by configuration");
+        Self::with_identity(key_store, handshake_store, None)
     }
 
     /// Uses the given identity, or none. For hosts that manage the identity themselves.
@@ -72,56 +107,128 @@ impl KeyEndpoints {
         handshake_store: HandshakeStore,
         identity:        Option<Arc<IdentityKey>>,
     ) -> Self {
-        Self { key_store, handshake_store, identity }
+        Self { key_store, handshake_store, identity, cnsa_identity: None, limiter: Arc::new(crate::ratelimit::ClientLimiter::new(crate::ratelimit::DEFAULT_HANDSHAKES_PER_MINUTE)) }
+    }
+
+    /// Uses the given identities, or none, for the v3 keys and the v4 keys respectively.
+    pub fn with_identities(
+        key_store:       Arc<RwLock<KeyStore>>,
+        handshake_store: HandshakeStore,
+        identity:        Option<Arc<IdentityKey>>,
+        cnsa_identity:   Option<Arc<alterion_ecdh::CnsaIdentityKey>>,
+    ) -> Self {
+        let mut keys = Self::with_identity(key_store, handshake_store, identity);
+        keys.cnsa_identity = cnsa_identity;
+        keys
+    }
+
+    /// Sets how many handshakes one client may start per minute through
+    /// [`handshake_for`](Self::handshake_for). Default:
+    /// [`DEFAULT_HANDSHAKES_PER_MINUTE`](crate::ratelimit::DEFAULT_HANDSHAKES_PER_MINUTE).
+    /// `0` disables the limit. Call before cloning: clones made earlier keep the old limiter.
+    pub fn with_handshake_limit(mut self, per_client_per_minute: u32) -> Self {
+        self.limiter = Arc::new(crate::ratelimit::ClientLimiter::new(per_client_per_minute));
+        self
     }
 
     /// Whether served keys carry signatures.
     pub fn is_signing(&self) -> bool { self.identity.is_some() }
 
+    /// The JSON of one served key: the v3 fields (`xwing_public_key`, `pq_sig`, and the X25519
+    /// fields for v2 clients) and the v4 fields (`cnsa_public_key`, `kind`, `issued_at`,
+    /// `cnsa_sig`), under `id_field`. Signature fields are present only when the matching
+    /// identity is loaded.
+    fn reply(&self, id_field: &str, k: alterion_ecdh::ServedKey, v3: Option<alterion_ecdh::SignedServedKey>) -> Value {
+        let mut out = match v3 {
+            Some(s) => json!({
+                "public_key": s.public_key, "xwing_public_key": s.xwing_public_key,
+                "expiry": s.expiry, "sig": s.sig, "pq_sig": s.pq_sig,
+            }),
+            None => json!({
+                "public_key": k.x25519_pk_b64(), "xwing_public_key": k.xwing_pk_b64(), "expiry": k.expiry,
+            }),
+        };
+        out[id_field] = json!(k.key_id);
+        out["kind"] = json!(match alterion_ecdh::key_kind(&k.key_id) {
+            alterion_ecdh::KeyKind::Static => "static",
+            alterion_ecdh::KeyKind::Handshake => "handshake",
+        });
+        match &self.cnsa_identity {
+            Some(id) => {
+                let s = id.sign_served(&k);
+                out["cnsa_public_key"] = json!(s.cnsa_public_key);
+                out["issued_at"] = json!(s.issued_at);
+                out["cnsa_sig"] = json!(s.cnsa_sig);
+            }
+            None => out["cnsa_public_key"] = json!(k.cnsa_pk_b64()),
+        }
+        out
+    }
+
     /// The current rotating key.
     pub async fn static_key(&self) -> Value {
-        match &self.identity {
+        let k = get_current_public_key_raw(&self.key_store).await;
+        let v3 = match &self.identity {
             Some(id) => {
-                let k = get_current_public_key_signed(&self.key_store, id).await;
-                json!({
-                    "key_id": k.key_id, "public_key": k.public_key, "xwing_public_key": k.xwing_public_key,
-                    "expiry": k.expiry, "sig": k.sig, "pq_sig": k.pq_sig,
-                })
+                // Cached per rotation. If a rotation landed between the two reads, sign the
+                // record we are actually serving.
+                let s = get_current_public_key_signed(&self.key_store, id).await;
+                Some(if s.key_id == k.key_id { s } else { alterion_ecdh::sign_served_record(id, k.clone()) })
             }
-            None => {
-                let k = get_current_public_key_raw(&self.key_store).await;
-                json!({
-                    "key_id": k.key_id, "public_key": k.x25519_pk_b64(),
-                    "xwing_public_key": k.xwing_pk_b64(), "expiry": k.expiry,
-                })
-            }
-        }
+            None => None,
+        };
+        self.reply("key_id", k, v3)
     }
 
     /// A fresh single-use handshake key, or `None` when the handshake store is at capacity
     /// (answer 503 and let the client retry).
+    ///
+    /// NOT rate limited. Each call costs an ML-KEM key generation and two signatures and takes
+    /// one of a global pool of slots, so on a public endpoint use
+    /// [`handshake_for`](Self::handshake_for) instead.
     pub fn handshake(&self) -> Option<Value> {
-        match &self.identity {
-            Some(id) => init_handshake_signed(&self.handshake_store, id).map(|k| json!({
-                "handshake_id": k.key_id, "public_key": k.public_key, "xwing_public_key": k.xwing_public_key,
-                "expiry": k.expiry, "sig": k.sig, "pq_sig": k.pq_sig,
-            })),
-            None => init_handshake_raw(&self.handshake_store).map(|k| json!({
-                "handshake_id": k.key_id, "public_key": k.x25519_pk_b64(),
-                "xwing_public_key": k.xwing_pk_b64(), "expiry": k.expiry,
-            })),
+        let k = init_handshake_raw(&self.handshake_store)?;
+        let v3 = self.identity.as_ref().map(|id| alterion_ecdh::sign_served_record(id, k.clone()));
+        Some(self.reply("handshake_id", k, v3))
+    }
+
+    /// A fresh single-use handshake key for `client`, subject to the per-client limit.
+    ///
+    /// Use this, not [`handshake`](Self::handshake), on any endpoint the public can reach.
+    /// `client` identifies who is asking: build it with
+    /// [`client_key`](crate::ratelimit::client_key) from the REAL client address (see that
+    /// function for what "real" means behind a proxy). The check runs before any key is
+    /// generated, so a refused request costs a hash lookup.
+    pub fn handshake_for(&self, client: &str) -> Result<Value, HandshakeRefused> {
+        if !self.limiter.allow(client) {
+            return Err(HandshakeRefused::RateLimited);
         }
+        self.handshake().ok_or(HandshakeRefused::AtCapacity)
     }
 
     /// `{ "identity_key": base64 }`, or `null` when keys are unsigned. See the module docs for
     /// why a client must not treat this response as its trust anchor.
     pub fn identity(&self) -> Value {
-        json!({ "identity_key": self.identity.as_ref().map(|id| id.public_key_b64()) })
+        json!({
+            "identity_key": self.identity.as_ref().map(|id| id.public_key_b64()),
+            "cnsa_identity_key": self.cnsa_identity.as_ref().map(|id| id.public_key_b64()),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn handshake_for_enforces_the_per_client_limit_before_generating_a_key() {
+        let hs = alterion_ecdh::init_handshake_store();
+        let keys = KeyEndpoints::with_identity(alterion_ecdh::init_key_store(3600), hs, None).with_handshake_limit(3);
+        for _ in 0..3 {
+            assert!(keys.handshake_for("203.0.113.9").is_ok());
+        }
+        assert_eq!(keys.handshake_for("203.0.113.9").unwrap_err(), HandshakeRefused::RateLimited);
+        assert!(keys.handshake_for("203.0.113.10").is_ok(), "another client is unaffected");
+    }
+
     use super::*;
     use alterion_ecdh::{init_handshake_store, init_key_store, verify_served_key};
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};

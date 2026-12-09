@@ -18,7 +18,7 @@
 
 _A full end-to-end encryption pipeline for Actix-web: hybrid post-quantum key exchange (X-Wing: X25519 + ML-KEM-768), AES-256-GCM session encryption, Argon2id password hashing, and a MessagePack + Deflate request/response pipeline, all behind a single middleware._
 
-> **JavaScript/TypeScript client?** See [alterion-encrypt-js](https://github.com/Alterion-Software/alterion-encrypt-js) — the framework-agnostic JS counterpart implementing the same wire protocol.
+> **JavaScript/TypeScript client?** See [alterion-encrypt-js](https://github.com/Alterion-Software/alterion-encrypt-js): the framework-agnostic JS counterpart implementing the same wire protocol.
 
 ---
 
@@ -63,13 +63,13 @@ The X-Wing key pair rotates automatically on a configurable interval with a 300-
 
 ```
 alterion_encrypt
-├── interceptor    Actix-web middleware — the main public API
+├── interceptor    Actix-web middleware: the main public API
 └── tools
     ├── crypt      AES-256-GCM encrypt/decrypt, Argon2id password hashing, Argon2id KDF
     ├── serializer MessagePack serialisation, Deflate compression, signed-response builder
     └── helper
         ├── hmac   HMAC-SHA256 sign / constant-time verify
-        ├── sha2   SHA-256 — raw bytes, hex string, file hash
+        ├── sha2   SHA-256: raw bytes, hex string, file hash
         └── pstore Versioned pepper store via OS native keyring (cross-platform)
 ```
 
@@ -201,7 +201,7 @@ async fn example_handler(req: HttpRequest) -> HttpResponse {
         Some(b) => b,
         None    => return HttpResponse::BadRequest().body("missing encrypted body"),
     };
-    // body.0 is the raw decrypted bytes — deserialise however you like
+    // body.0 is the raw decrypted bytes: deserialise however you like
     HttpResponse::Ok().json(serde_json::json!({ "ok": true }))
 }
 ```
@@ -295,8 +295,9 @@ let keys = alterion_encrypt::KeyEndpoints::new(store.clone(), hs.clone());
   `alterion_identity_v1` in `ALTERION_PEPPER_DIR` (written with mode 0600).
 - It must survive restarts once clients pin it. The kernel keyring does not survive a reboot,
   so a deployment with pinning clients should use `ALTERION_PEPPER_DIR` on durable storage.
-- If the store is unavailable the server still starts and serves unsigned keys, with an error
-  in the log. A stored identity that does not decode is an error, never regenerated.
+- If the identity cannot be loaded or created, `KeyEndpoints::new` panics and the server does
+  not start. It does not fall back to unsigned keys (`try_new` returns the error instead;
+  `unsigned` runs without an identity on purpose). A stored identity that does not decode is an error, never regenerated.
 - Clients verify with `verifyServedKey` (JS) or `verify_served_key` (Rust) against the identity
   public key, given to them at BUILD time. `/api/ecdh/identity` is for the operator to copy the
   key from; a client that fetches its anchor there at run time has verified nothing.
@@ -338,7 +339,7 @@ let pt = crypt::aes_decrypt(&ct, &key)?;
 let (hash, pepper_version) = crypt::hash_password("my-password")?;
 let valid = crypt::verify_password("my-password", &hash, pepper_version)?;
 
-// Argon2id KDF — encrypt/decrypt a secret string with a password
+// Argon2id KDF: encrypt/decrypt a secret string with a password
 let blob   = crypt::key_encrypt("secret value", "master-password")?;
 let secret = crypt::key_decrypt(&blob, "master-password")?;
 ```
@@ -359,7 +360,7 @@ let bytes = serializer::build_signed_response(&response, &enc_key)?;
 // ── Client side ──────────────────────────────────────────────────────────────
 
 // Build an encrypted request packet (JSON → compress → msgpack → AES-256-GCM → Request).
-// Returns wire bytes and the AES key — hold enc_key to decrypt the server's response.
+// Returns wire bytes and the AES key: hold enc_key to decrypt the server's response.
 let (wire_bytes, enc_key) =
     serializer::build_request_packet(&request, &server_pk, key_id)?;
 
@@ -441,7 +442,7 @@ Handler returns JSON bytes
   MessagePack encode  ──→  ByteBuf
         │
         ▼
-  AES-256-GCM encrypt  (enc_key — same key the client generated for the request)
+  AES-256-GCM encrypt  (enc_key: same key the client generated for the request)
         │
         ▼
   HMAC-SHA256 sign  (mac_key derived from enc_key via HKDF, over the ciphertext)
@@ -459,11 +460,71 @@ the response must be discarded.
 
 ---
 
+## Changes in 3.0.0 (envelope v4, the CNSA 2.0 parameter profile)
+
+3.0.0 adds a second post-quantum envelope beside v3. Nothing about v3 changes on the wire, and a
+3.0.0 server keeps accepting v3 clients. [`COMPLIANCE.md`](COMPLIANCE.md) states precisely what
+the new profile is and is not; it is NOT a compliance or certification status.
+
+- **Envelope v4.** `MLKEM1024-P384` key exchange (ML-KEM-1024 + ECDH P-384,
+  draft-irtf-cfrg-concrete-hybrid-kems-04), HKDF-SHA384, HMAC-SHA384, AES-256-GCM. Build packets
+  with `tools::v4::build_request_packet_v4`; the interceptor accepts them with no configuration.
+- **`min_envelope`.** Set `interceptor.min_envelope = ENVELOPE_V4` to refuse everything older.
+  `require_post_quantum` still means "v3 or newer".
+- **A second identity.** Served v4 keys are signed with ECDSA P-384 + ML-DSA-87. The seed is a
+  separate secret, `alterion_identity_v2` (160 hex characters), created next to
+  `alterion_identity_v1` on first start. **Back it up and pin its public key in v4 clients**; it
+  is logged at WARN when created and served at the identity endpoint as `cnsa_identity_key`.
+- **Key endpoint replies gain fields**: `cnsa_public_key`, `kind`, `issued_at`, `cnsa_sig`. The
+  v4 signature covers the key kind and the issue time, so a signed static key cannot be passed
+  off as a single-use key, and clients get server time from a signed field.
+- **Every handshake now also generates an ML-KEM-1024 and a P-384 key pair**, and is signed
+  twice. A handshake costs roughly twice what it did. One handshake id covers both key types
+  and is good for one request in total.
+- **`fips` Cargo feature** (off by default): builds aws-lc-rs against the AWS-LC FIPS module.
+  Needs CMake and Go. Only the v4 path keeps every request-path primitive inside that module.
+- **Breaking for Rust callers**: `ServedKey` has a new field `cnsa_pk`; `KeyEntry` a new public
+  field `cnsa_public_key`; `KeyEndpoints::try_new` now also loads the v4 identity.
+- **The v4 code is new and unreviewed.** See `SECURITY-REVIEW.md`.
+
+## Changes in 2.1.0 (review fixes)
+
+2.1.0 closes findings of the 2026-12-09 review; `SECURITY-REVIEW.md` lists every finding and
+what was done. What a deployer will notice:
+
+- **`KeyEndpoints::new` panics if the server identity cannot be loaded or created.** It used to
+  start anyway and serve unsigned keys. Use `KeyEndpoints::try_new` to handle the error, or
+  `KeyEndpoints::unsigned` to run without an identity on purpose.
+- **Identity and pepper files are checked.** A file that group or others can read or write, a
+  symlink, or a file owned by another user is refused: `chmod 600` it. New files are created
+  exclusively, so several workers or replicas starting on an empty directory agree on one
+  identity. A newly generated identity is logged at WARN.
+- **One replay store per process.** `Interceptor::new_with_memory_replay` now shares one store
+  across every worker. Before, each worker had its own and a captured packet was accepted once
+  per worker.
+- **Only the canonical packet encoding is accepted** for v2 and v3 (a MessagePack map, exact
+  types, shortest lengths). Packets from this crate and from the npm package are canonical.
+- **HEAD and OPTIONS with a body are refused** under `require_encrypted`, and replies with
+  status 1xx, 204 or 304 are sent with no body.
+- **Sealed headers.** `build_request_packet_with_headers` carries credentials inside the
+  packet; the interceptor sets the names in `sealed_headers` (default `authorization`) on the
+  request. Set `require_sealed_credentials = true` to refuse those names as plain headers.
+  Without that, whoever terminates TLS can reuse a credential it read from a header.
+- **`KeyEndpoints::handshake_for(client)`** applies a per-client limit (30 a minute by default,
+  `with_handshake_limit`). Build the client key with `client_key(addr)`.
+- **`require_request_context` now also refuses legacy packets**, which cannot carry a context.
+- **`verify_served_key_kind`** checks that a served key is the kind that was asked for.
+- `decapsulate_ephemeral` and `ecdh_ephemeral` are deprecated; use the `_with` forms.
+- Stream text is no longer corrupted when a multi-byte character spans two chunks.
+- An unknown key id now costs the same time as a live one.
+
 ## Security documents
 
 - [`SPEC.md`](SPEC.md): the wire format, precise enough to write a second implementation.
 - [`THREAT-MODEL.md`](THREAT-MODEL.md): what is defended, what is not, and what a deployer must do.
-- [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md): the record of internal reviews and the known open items. No independent audit has been done.
+- [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md): the record of internal reviews, every finding and its disposition, and the open items. No independent audit has been done.
+- [`COMPLIANCE.md`](COMPLIANCE.md): the CNSA 2.0 parameter profile (envelope v4), where each primitive runs, the FIPS 140-3 facts, and what can and cannot be claimed.
+- [`reviews/`](reviews/): reviewer briefs and reports, verbatim.
 - [`vectors/`](vectors/README.md): frozen vectors for the envelope, checked by this crate and by the npm package.
 
 ## Contributing

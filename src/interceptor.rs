@@ -13,13 +13,14 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::RwLock;
-use alterion_ecdh::{KeyStore, HandshakeStore, decapsulate, decapsulate_ephemeral_with, ecdh, ecdh_ephemeral_with};
+use alterion_ecdh::{KeyStore, HandshakeStore, decapsulate, decapsulate_ephemeral_with, decapsulate_cnsa, decapsulate_cnsa_ephemeral_with, ecdh, ecdh_ephemeral_with};
+use crate::tools::v4::{derive_wrap_key_v4, ENVELOPE_V4};
 use redis::aio::ConnectionManager;
 use serde_bytes::ByteBuf;
 use crate::tools::helper::sha2;
 use crate::tools::serializer::{
     deserialize_packet, deserialize, decompress,
-    derive_wrap_key, derive_wrap_key_v3, unwrap_session_key, open_request_data,
+    derive_wrap_key, derive_wrap_key_v3, unwrap_session_key, open_request_data, open_request_headers,
     build_signed_response_versioned, build_stream_frame, request_context,
     SerializerError, ENVELOPE_LEGACY, ENVELOPE_V3,
     MAX_DECOMPRESSED_SIZE, REPLAY_STORE_TTL_SECS,
@@ -57,7 +58,21 @@ struct ReplayInner {
 }
 
 impl MemoryReplayStore {
-    /// Creates an `Arc`-wrapped store whose entries expire after `ttl`.
+    /// The one store every [`Interceptor::new_with_memory_replay`] in this process shares.
+    ///
+    /// An `Interceptor` is built inside the `HttpServer::new` factory, which actix runs once
+    /// PER WORKER THREAD. A store created there would be per worker, and a captured packet
+    /// would be accepted once by each worker: with four workers, four times. Replay keys are
+    /// digests of a per-packet random value, so one store can serve every scope and key store
+    /// in the process without collisions.
+    pub fn shared() -> Arc<Self> {
+        static SHARED: std::sync::OnceLock<Arc<MemoryReplayStore>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Self::new(Duration::from_secs(REPLAY_STORE_TTL_SECS))).clone()
+    }
+
+    /// Creates an `Arc`-wrapped store whose entries expire after `ttl`. A store made here is
+    /// separate from every other; build it ONCE, outside the server factory, and clone the
+    /// `Arc` into each worker. Prefer [`shared`](Self::shared).
     pub fn new(ttl: Duration) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(ReplayInner { seen: HashSet::new(), order: VecDeque::new() }),
@@ -316,6 +331,25 @@ pub struct Interceptor {
     /// Default: `false`, because clients move one release at a time. Turn it on as soon as every
     /// client sends v3; it overrides `accept_legacy_envelope`.
     pub require_post_quantum:  bool,
+    /// The lowest envelope version accepted: `0` (no minimum), [`ENVELOPE_V3`] or
+    /// [`ENVELOPE_V4`](crate::tools::v4::ENVELOPE_V4). Set it to `ENVELOPE_V4` to accept only
+    /// the CNSA 2.0 profile (`MLKEM1024-P384`, SHA-384). `require_post_quantum` is the same as
+    /// a minimum of `ENVELOPE_V3`; the higher of the two applies. Default: `0`.
+    pub min_envelope:          u8,
+    /// Header names (lower case) the server takes from a packet's SEALED header block and sets
+    /// on the request before the handler runs, replacing any plain header of the same name.
+    /// Names not listed here are ignored even when sealed, so a client cannot inject arbitrary
+    /// headers. Default: `["authorization"]`.
+    pub sealed_headers:        Vec<String>,
+    /// Refuse any request on this scope that carries one of [`sealed_headers`](Self::sealed_headers)
+    /// as a PLAIN header.
+    ///
+    /// Sealing a request needs no secret. So whoever terminates TLS in front of the server can
+    /// read a plain `Authorization` header, build a sealed request of their own, attach the
+    /// stolen credential and read the sealed reply. With this on, a credential is only accepted
+    /// from inside the envelope, where that party cannot see it. Default: `false`, because
+    /// clients have to move their credentials into the packet first.
+    pub require_sealed_credentials: bool,
 }
 
 impl Interceptor {
@@ -333,7 +367,7 @@ impl Interceptor {
             key_store,
             handshake_store,
             replay_store:           None,
-            memory_replay_store:    Some(MemoryReplayStore::new(Duration::from_secs(REPLAY_STORE_TTL_SECS))),
+            memory_replay_store:    Some(MemoryReplayStore::shared()),
             max_body_bytes:         DEFAULT_MAX_BODY_BYTES,
             max_decompressed_bytes: MAX_DECOMPRESSED_SIZE,
             allow_encrypted_get:    false,
@@ -343,6 +377,9 @@ impl Interceptor {
             accept_legacy_envelope: LEGACY_ENVELOPE_COMPILED,
             require_request_context: false,
             require_post_quantum:   false,
+            min_envelope:           0,
+            sealed_headers:         vec!["authorization".to_owned()],
+            require_sealed_credentials: false,
         }
     }
 }
@@ -387,14 +424,22 @@ where
         }
         // `require_post_quantum` refuses legacy packets whatever this flag says, so warning about
         // them then would describe a door that is already shut.
-        if accept_legacy && !self.require_post_quantum {
+        if accept_legacy && !self.require_post_quantum && self.min_envelope == 0 {
             tracing::warn!(
                 "alterion-encrypt: legacy (v1) envelopes are accepted. Their timestamp is not \
                  authenticated, so static-key packets are replayable after the replay store TTL. \
                  Set accept_legacy_envelope = false once every client sends v2."
             );
         }
-        if !self.require_post_quantum {
+        {
+            let min = self.min_envelope.max(if self.require_post_quantum { ENVELOPE_V3 } else { 0 });
+            let mut accepted = vec!["v4 (MLKEM1024-P384)"];
+            if min <= ENVELOPE_V3 { accepted.push("v3 (X-Wing)"); }
+            if min <= 2 { accepted.push("v2 (X25519)"); }
+            if min == 0 && accept_legacy { accepted.push("legacy"); }
+            tracing::info!(accepted = %accepted.join(", "), "alterion-encrypt: envelope versions accepted on this scope");
+        }
+        if !self.require_post_quantum && self.min_envelope < ENVELOPE_V3 {
             tracing::warn!(
                 "alterion-encrypt: pre-quantum (v2/legacy) envelopes are accepted. Their X25519 \
                  key exchange can be recorded now and decrypted once elliptic curves fall. Set \
@@ -421,7 +466,9 @@ where
             require_encrypted:     self.require_encrypted,
             accept_legacy_envelope: accept_legacy,
             require_request_context: self.require_request_context,
-            require_post_quantum:  self.require_post_quantum,
+            min_envelope:          self.min_envelope.max(if self.require_post_quantum { ENVELOPE_V3 } else { 0 }),
+            sealed_headers:        Rc::new(self.sealed_headers.iter().map(|h| h.to_ascii_lowercase()).collect()),
+            require_sealed_credentials: self.require_sealed_credentials,
         }))
     }
 }
@@ -445,7 +492,9 @@ pub struct InterceptorService<S> {
     require_encrypted:     bool,
     accept_legacy_envelope: bool,
     require_request_context: bool,
-    require_post_quantum:  bool,
+    min_envelope:          u8,
+    sealed_headers:        Rc<Vec<String>>,
+    require_sealed_credentials: bool,
 }
 
 /// The uniform rejection. `why` goes to the log only.
@@ -479,7 +528,9 @@ where
         let require_encrypted     = self.require_encrypted;
         let accept_legacy         = self.accept_legacy_envelope;
         let require_ctx           = self.require_request_context;
-        let require_pq            = self.require_post_quantum;
+        let min_envelope          = self.min_envelope;
+        let sealed_headers        = self.sealed_headers.clone();
+        let require_sealed_creds  = self.require_sealed_credentials;
 
         Box::pin(async move {
             // Exemption is decided BEFORE the payload is touched. The whole point is that an
@@ -488,11 +539,20 @@ where
                 return Ok(service.call(req).await?.map_into_left_body());
             }
 
+            // A credential in a plain header is visible to whoever terminates TLS, and that
+            // party can seal a request of its own around it. Refused before anything else.
+            if require_sealed_creds && sealed_headers.iter().any(|h| req.headers().contains_key(h.as_str())) {
+                return Err(rejected("credential header sent in the clear"));
+            }
+
             // Owned: the method is read again after `take_payload()`, which needs `&mut req`.
             let method = req.method().as_str().to_owned();
             let path   = req.path().to_owned();
             let has_body = match method.as_str() {
-                "HEAD" | "OPTIONS" => false,
+                // HEAD and OPTIONS carry no body in practice, but nothing stops a client sending
+                // one, and a route registered for every method would then receive it in the
+                // clear. Under enforcement they are read like a GET so that can be refused.
+                "HEAD" | "OPTIONS" => require_encrypted,
                 // A GET is not normally read as a packet. But when encryption is REQUIRED, a GET
                 // that carries a body has to be inspected anyway: skipping it means the enforcement
                 // branch is never reached, and a handler that reads a GET body is then completely
@@ -521,15 +581,26 @@ where
                         "GET requests must not carry a body on an encrypted endpoint",
                     ));
                 }
+                if !raw.is_empty() && require_encrypted && matches!(method.as_str(), "HEAD" | "OPTIONS") {
+                    return Err(actix_web::error::ErrorBadRequest(
+                        "HEAD and OPTIONS requests must not carry a body on an encrypted endpoint",
+                    ));
+                }
 
                 if !raw.is_empty() {
                     match deserialize_packet(&raw) {
                         Ok(packet) => {
-                            if packet.v != ENVELOPE_V3 && require_pq {
-                                return Err(rejected("pre-quantum envelope not accepted"));
+                            // Versions are ordered by strength: legacy 0, v2 2, v3 3, v4 4.
+                            if packet.v < min_envelope {
+                                return Err(rejected("envelope version below the configured minimum"));
                             }
                             if packet.v == ENVELOPE_LEGACY && !accept_legacy {
                                 return Err(rejected("legacy envelope not accepted"));
+                            }
+                            if packet.v == ENVELOPE_LEGACY && require_ctx {
+                                // A legacy packet cannot carry a context at all, so accepting
+                                // one here would make the requirement optional.
+                                return Err(rejected("legacy envelope cannot be bound to a request"));
                             }
                             if packet.v != ENVELOPE_LEGACY {
                                 // A bound packet must have been built for THIS request. A
@@ -554,13 +625,32 @@ where
                             //  - the replay marker must not be written for a packet whose body is
                             //    not authentic, or a corrupted copy that arrives first would get
                             //    the genuine packet refused as a replay.
-                            let open = |wrap_key: Zeroizing<[u8; 32]>| -> Option<(Zeroizing<[u8; 32]>, Vec<u8>)> {
+                            type Opened = (Zeroizing<[u8; 32]>, Vec<u8>, Vec<(String, String)>);
+                            let open = |wrap_key: Zeroizing<[u8; 32]>| -> Option<Opened> {
                                 let enc_key = unwrap_session_key(&packet, &wrap_key).ok()?;
                                 let plain   = open_request_data(&packet, &enc_key).ok()?;
-                                Some((enc_key, plain))
+                                // The sealed header block is part of the proof: a packet whose
+                                // headers do not open is refused before anything is consumed.
+                                let headers = open_request_headers(&packet, &enc_key).ok()?;
+                                Some((enc_key, plain, headers))
                             };
                             let ephemeral = packet.key_id.starts_with("hs_");
-                            let (enc_key, decrypted) = if packet.v == ENVELOPE_V3 {
+                            let (enc_key, decrypted, opened_headers) = if packet.v == ENVELOPE_V4 {
+                                if ephemeral {
+                                    decapsulate_cnsa_ephemeral_with(
+                                        &handshake_store, &packet.key_id, &packet.kem_ct,
+                                        |ss, server_pk| open(derive_wrap_key_v4(ss, &packet.kem_ct, server_pk)),
+                                    )
+                                    .await
+                                    .map_err(|e| rejected(&format!("handshake decapsulate (v4): {e}")))?
+                                } else {
+                                    let (ss, server_pk) = decapsulate_cnsa(&key_store, &packet.key_id, &packet.kem_ct)
+                                        .await
+                                        .map_err(|e| rejected(&format!("static decapsulate (v4): {e}")))?;
+                                    open(derive_wrap_key_v4(&ss, &packet.kem_ct, &server_pk[..]))
+                                        .ok_or_else(|| rejected("unwrap or body tag"))?
+                                }
+                            } else if packet.v == ENVELOPE_V3 {
                                 if ephemeral {
                                     decapsulate_ephemeral_with(
                                         &handshake_store, &packet.key_id, &packet.kem_ct,
@@ -633,6 +723,18 @@ where
                                 }
                             }
 
+                            for (name, value) in opened_headers {
+                                if !sealed_headers.contains(&name) {
+                                    continue;
+                                }
+                                let (Ok(n), Ok(v)) = (
+                                    actix_web::http::header::HeaderName::from_bytes(name.as_bytes()),
+                                    actix_web::http::header::HeaderValue::from_str(&value),
+                                ) else {
+                                    return Err(rejected("sealed header is not a valid HTTP header"));
+                                };
+                                req.headers_mut().insert(n, v);
+                            }
                             req.extensions_mut().insert(DecryptedBody(decrypted));
                             req.extensions_mut().insert(RequestSessionKeys {
                                 enc_key: *enc_key,
@@ -706,6 +808,10 @@ where
                 // is unspecified. v2 and v3 emit one more frame after it, the end marker.
                 let mut inner_done = false;
                 let mut fin_sent = false;
+                // Bytes of a UTF-8 character whose remainder is in the next chunk. Converting
+                // each chunk on its own turned a character split across two chunks into two
+                // replacement characters, silently and under a valid tag.
+                let mut tail: Vec<u8> = Vec::new();
                 let stream = futures_util::stream::poll_fn(move |cx| {
                     use std::task::Poll;
                     let seal = |seq: u64, text: &str, fin: bool, key: &[u8; 32]| {
@@ -722,6 +828,22 @@ where
                         })
                     };
                     if inner_done {
+                        if !tail.is_empty() {
+                            // The stream ended inside a character: that is the handler's
+                            // malformed output, and it is passed on as such.
+                            let text = String::from_utf8_lossy(&tail).into_owned();
+                            tail.clear();
+                            seq = seq.saturating_add(1);
+                            return match seal(seq, &text, false, &enc_key) {
+                                Ok(b) => Poll::Ready(Some(Ok(b))),
+                                Err(e) => {
+                                    tracing::error!(error = %e, "alterion-encrypt: chunk seal failed");
+                                    Poll::Ready(Some(Err(actix_web::error::ErrorInternalServerError(
+                                        "stream chunk encryption failed",
+                                    ))))
+                                }
+                            };
+                        }
                         if version != ENVELOPE_LEGACY && !fin_sent {
                             fin_sent = true;
                             seq = seq.saturating_add(1);
@@ -749,12 +871,29 @@ where
                             actix_web::error::ErrorInternalServerError("stream body error"),
                         ))),
                         Poll::Ready(Some(Ok(chunk))) => {
-                            seq = seq.saturating_add(1);
                             // A JSON frame, so the ORDINARY client decoder handles it: the payload
                             // of every stream frame is a normal signed response packet. SSE is a
                             // text protocol, so the chunk goes in as a string rather than being
                             // base64-encoded a second time inside the envelope.
-                            let text = String::from_utf8_lossy(&chunk).into_owned();
+                            tail.extend_from_slice(&chunk);
+                            let text = match std::str::from_utf8(&tail) {
+                                Ok(t) => { let t = t.to_owned(); tail.clear(); t }
+                                // Cut inside a character: send what is complete, keep the rest.
+                                Err(e) if e.error_len().is_none() => {
+                                    let rest = tail.split_off(e.valid_up_to());
+                                    let t = String::from_utf8_lossy(&tail).into_owned();
+                                    tail = rest;
+                                    t
+                                }
+                                // Bytes that are not UTF-8 at all.
+                                Err(_) => { let t = String::from_utf8_lossy(&tail).into_owned(); tail.clear(); t }
+                            };
+                            if text.is_empty() {
+                                // Nothing complete yet; ask for the next chunk.
+                                cx.waker().wake_by_ref();
+                                return Poll::Pending;
+                            }
+                            seq = seq.saturating_add(1);
                             match seal(seq, &text, false, &enc_key) {
                                 Ok(b) => Poll::Ready(Some(Ok(b))),
                                 // Fail closed here too: a chunk that will not seal leaves as an
@@ -784,6 +923,16 @@ where
                     head.set_body(BoxBody::new(actix_web::body::BodyStream::new(stream)))
                         .map_into_right_body(),
                 ));
+            }
+
+            // 1xx, 204 and 304 have no body by definition. Attaching a sealed packet to one puts
+            // bytes on the connection that a proxy reads as the start of the NEXT response.
+            let status = head.status();
+            if status.is_informational()
+                || status == actix_web::http::StatusCode::NO_CONTENT
+                || status == actix_web::http::StatusCode::NOT_MODIFIED
+            {
+                return Ok(ServiceResponse::new(req, head.set_body(BoxBody::new(())).map_into_right_body()));
             }
 
             let body_bytes = actix_web::body::to_bytes(body)

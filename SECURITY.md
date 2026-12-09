@@ -4,9 +4,10 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 2.0.x   | Yes       |
-| 1.10.x  | Security fixes only, while deployments move to the v3 envelope |
-| < 1.10  | No        |
+| 3.0.x   | Yes       |
+| 2.1.x   | Security fixes only |
+| 2.0.x   | No: upgrade, 2.1.0 fixes findings of the 2026-12-09 review |
+| < 2.0   | No        |
 
 ## Reporting a Vulnerability
 

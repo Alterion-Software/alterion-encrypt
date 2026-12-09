@@ -269,6 +269,7 @@ async fn a_low_order_client_point_is_refused() {
         v: ENVELOPE_V2,
         ctx: String::new(),
         kem_ct: ByteBuf::new(),
+        hdr: ByteBuf::new(),
     }).unwrap();
 
     assert_eq!(post!(&app, wire), 401, "a degenerate key exchange was accepted");

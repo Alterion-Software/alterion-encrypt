@@ -109,6 +109,7 @@ pub const ENVELOPE_V2: u8 = 2;
 pub const ENVELOPE_V3: u8 = 3;
 /// Marker for a packet with no `v` field.
 pub const ENVELOPE_LEGACY: u8 = 0;
+pub use super::v4::ENVELOPE_V4;
 
 const LABEL_REQUEST:      &[u8] = b"alterion-v2-request";
 const LABEL_RESPONSE:     &[u8] = b"alterion-v2-response";
@@ -121,6 +122,69 @@ const AAD_STREAM:         &[u8] = b"alterion-stream-v2";
 const AAD_KX_V3:          &[u8] = b"alterion-kx-v3";
 const AAD_REQUEST_V3:     &[u8] = b"alterion-req-v3";
 const WRAP_INFO_V3:       &[u8] = b"alterion-wrap-v3";
+const AAD_HEADERS_V3:     &[u8] = b"alterion-hdr-v3";
+
+/// Most sealed headers one packet may carry, and the largest sealed `hdr` field in bytes.
+pub const MAX_SEALED_HEADERS: usize = 16;
+pub const MAX_SEALED_HEADER_BYTES: usize = 16 * 1024;
+
+/// Associated data of the sealed header block. Bound to `kx`, which is unique to the packet and
+/// itself bound to the key id, key exchange, timestamp and context, so a header block cannot be
+/// moved to another packet.
+pub fn headers_aad_v3(kx: &[u8]) -> Vec<u8> {
+    let mut out = AAD_HEADERS_V3.to_vec();
+    put_len_prefixed(&mut out, kx);
+    out
+}
+
+fn seal_headers(headers: &[(&str, &str)], req_key: &[u8; 32], kx: &[u8]) -> Result<Vec<u8>, SerializerError> {
+    if headers.is_empty() {
+        return Ok(Vec::new());
+    }
+    if headers.len() > MAX_SEALED_HEADERS {
+        return Err(SerializerError::Serialize("too many sealed headers".into()));
+    }
+    let mut map = std::collections::BTreeMap::new();
+    for (name, value) in headers {
+        if name.is_empty() || map.insert(name.to_ascii_lowercase(), (*value).to_owned()).is_some() {
+            return Err(SerializerError::Serialize("empty or repeated sealed header name".into()));
+        }
+    }
+    let plain = Zeroizing::new(serialize(&map)?);
+    let sealed = aes_encrypt_aad(&plain, req_key, &headers_aad_v3(kx))
+        .map_err(|e| SerializerError::Serialize(e.to_string()))?;
+    if sealed.len() > MAX_SEALED_HEADER_BYTES {
+        return Err(SerializerError::Serialize("sealed headers too large".into()));
+    }
+    Ok(sealed)
+}
+
+/// Server side: opens the sealed header block of a v3 packet with the session key from
+/// [`unwrap_session_key`]. Returns `(lower-case name, value)` pairs; empty when the packet has
+/// none. A block on any other envelope version, a bad tag, an oversized block or a name that is
+/// not lower case is an authentication failure.
+pub fn open_request_headers(packet: &Request, enc_key: &[u8; 32]) -> Result<Vec<(String, String)>, SerializerError> {
+    if packet.hdr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !matches!(packet.v, ENVELOPE_V3 | ENVELOPE_V4) || packet.hdr.len() > MAX_SEALED_HEADER_BYTES {
+        return Err(SerializerError::Authentication);
+    }
+    let plain = if packet.v == ENVELOPE_V4 {
+        super::v4::open_request_headers_v4(packet, enc_key).map_err(|_| SerializerError::Authentication)?
+    } else {
+        let req_key = derive_request_key(enc_key);
+        Zeroizing::new(
+            aes_decrypt_aad(&packet.hdr, &req_key, &headers_aad_v3(&packet.kx)).map_err(|_| SerializerError::Authentication)?,
+        )
+    };
+    let map: std::collections::BTreeMap<String, String> =
+        deserialize_exact(&plain).map_err(|_| SerializerError::Authentication)?;
+    if map.len() > MAX_SEALED_HEADERS || map.keys().any(|k| k.is_empty() || k.chars().any(|c| c.is_ascii_uppercase())) {
+        return Err(SerializerError::Authentication);
+    }
+    Ok(map.into_iter().collect())
+}
 
 /// Derives a 32-byte AES wrapping key from the ECDH shared secret via HKDF-SHA256,
 /// binding both parties' public keys into the derivation via the salt.
@@ -177,7 +241,7 @@ pub fn derive_response_mac_key_v2(master: &[u8; 32]) -> Zeroizing<[u8; 32]> { hk
 #[cfg(feature = "legacy_envelope")]
 fn derive_response_mac_key_v1(enc_key: &[u8; 32]) -> Zeroizing<[u8; 32]> { hkdf_label(enc_key, b"alterion-response-mac") }
 
-fn put_len_prefixed(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn put_len_prefixed(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u32).to_be_bytes());
     out.extend_from_slice(b);
 }
@@ -194,7 +258,7 @@ pub fn kx_aad_v3(key_id: &str, kem_ct: &[u8], ts: i64, ctx: &str) -> Vec<u8> {
     kx_aad_labelled(AAD_KX_V3, key_id, kem_ct, ts, ctx)
 }
 
-fn kx_aad_labelled(label: &[u8], key_id: &str, client_pk: &[u8], ts: i64, ctx: &str) -> Vec<u8> {
+pub(crate) fn kx_aad_labelled(label: &[u8], key_id: &str, client_pk: &[u8], ts: i64, ctx: &str) -> Vec<u8> {
     let mut out = label.to_vec();
     put_len_prefixed(&mut out, key_id.as_bytes());
     put_len_prefixed(&mut out, client_pk);
@@ -214,7 +278,7 @@ pub fn request_aad_v3(key_id: &str, kem_ct: &[u8], kx: &[u8], ts: i64, ctx: &str
     request_aad_labelled(AAD_REQUEST_V3, key_id, kem_ct, kx, ts, ctx)
 }
 
-fn request_aad_labelled(label: &[u8], key_id: &str, client_pk: &[u8], kx: &[u8], ts: i64, ctx: &str) -> Vec<u8> {
+pub(crate) fn request_aad_labelled(label: &[u8], key_id: &str, client_pk: &[u8], kx: &[u8], ts: i64, ctx: &str) -> Vec<u8> {
     let mut out = label.to_vec();
     put_len_prefixed(&mut out, key_id.as_bytes());
     put_len_prefixed(&mut out, client_pk);
@@ -264,6 +328,13 @@ pub struct Request {
     pub ctx:       String,
     #[serde(default, skip_serializing_if = "is_empty_buf")]
     pub kem_ct:    ByteBuf,
+    /// Sealed request headers (v3 only, optional): a MessagePack map of lower-case header name
+    /// to value, sealed under the request key with associated data
+    /// `"alterion-hdr-v3" || lp(kx)`. Carries credentials that would otherwise travel as plain
+    /// HTTP headers, where whoever terminates TLS can read them and reuse them in a sealed
+    /// request of their own. See [`build_request_packet_with_headers`].
+    #[serde(default, skip_serializing_if = "is_empty_buf")]
+    pub hdr:       ByteBuf,
 }
 
 fn is_empty_buf(b: &ByteBuf) -> bool { b.is_empty() }
@@ -344,7 +415,7 @@ pub fn deserialize<T: DeserializeOwned>(data: &[u8]) -> Result<T, SerializerErro
 /// Like [`deserialize`] but refuses trailing bytes. Envelopes are decoded with this so a
 /// packet is exactly one MessagePack value and nothing else; fields with defaults could
 /// otherwise be silently shed by a damaged map header.
-fn deserialize_exact<T: DeserializeOwned>(data: &[u8]) -> Result<T, SerializerError> {
+pub(crate) fn deserialize_exact<T: DeserializeOwned>(data: &[u8]) -> Result<T, SerializerError> {
     let mut de = rmp_serde::Deserializer::new(std::io::Cursor::new(data));
     let value = T::deserialize(&mut de)
         .map_err(|e| SerializerError::Deserialize(e.to_string()))?;
@@ -352,6 +423,36 @@ fn deserialize_exact<T: DeserializeOwned>(data: &[u8]) -> Result<T, SerializerEr
         return Err(SerializerError::Deserialize("trailing bytes after packet".into()));
     }
     Ok(value)
+}
+
+/// True when `data` is a MessagePack MAP with string keys from the packet's field set, each
+/// value of the exact type the specification gives it, and every length and integer in its
+/// shortest encoding. Re-encoding the parsed value and comparing bytes checks the last part.
+fn is_canonical_packet(data: &[u8]) -> bool {
+    use rmpv::Value;
+    let mut cursor = std::io::Cursor::new(data);
+    let Ok(value) = rmpv::decode::read_value(&mut cursor) else { return false };
+    if cursor.position() != data.len() as u64 {
+        return false;
+    }
+    let Value::Map(entries) = &value else { return false };
+    let mut seen: Vec<&str> = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        let Value::String(k) = k else { return false };
+        let Some(k) = k.as_str() else { return false };
+        let type_ok = match k {
+            "data" | "kx" | "client_pk" | "kem_ct" | "hdr" => matches!(v, Value::Binary(_)),
+            "key_id" | "ctx"                       => matches!(v, Value::String(s) if s.is_str()),
+            "ts" | "v"                             => matches!(v, Value::Integer(_)),
+            _                                      => false,
+        };
+        if !type_ok || seen.contains(&k) {
+            return false;
+        }
+        seen.push(k);
+    }
+    let mut again = Vec::with_capacity(data.len());
+    rmpv::encode::write_value(&mut again, &value).is_ok() && again == data
 }
 
 /// Deflate-compresses `data` and returns the compressed bytes.
@@ -373,7 +474,7 @@ pub fn decompress(data: &[u8], max_size: usize) -> Result<Vec<u8>, SerializerErr
     let mut out     = Vec::new();
     decoder
         .by_ref()
-        .take(max_size as u64 + 1)
+        .take((max_size as u64).saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e: std::io::Error| SerializerError::Decompress(e.to_string()))?;
     if out.len() > max_size {
@@ -398,18 +499,37 @@ fn now_unix() -> Result<i64, SerializerError> {
 /// [`SerializerError::TimestampOutOfWindow`] when `ts` deviates more than
 /// [`REPLAY_WINDOW_SECS`] from the server clock. A legacy packet (`v` absent) is returned with
 /// `v == ENVELOPE_LEGACY`; the caller decides whether to accept it.
-pub fn deserialize_packet(data: &[u8]) -> Result<Request, SerializerError> {
+/// Parses and shape-checks a request packet WITHOUT judging its timestamp: exact length, the
+/// canonical encoding for v2 and v3, and exactly one kind of key exchange material per version.
+/// [`deserialize_packet`] is this plus the timestamp window; use that on a server. This exists
+/// for tools and tests that work on packets made at another time.
+pub fn parse_packet(data: &[u8]) -> Result<Request, SerializerError> {
     let packet = deserialize_exact::<Request>(data)?;
+    // serde accepts more than one byte string for the same packet: a positional array in place
+    // of the map, a string where bytes are expected, a wider integer than needed. The tags
+    // cover the VALUES, so none of that changes what the packet says, but it means the bytes on
+    // the wire are not unique. Authenticated envelopes (v2, v3) must be in the one canonical
+    // form; the legacy envelope is left alone because pre-1.5 clients are not being changed.
+    if packet.v != ENVELOPE_LEGACY && !is_canonical_packet(data) {
+        return Err(SerializerError::Malformed);
+    }
     // Each version carries exactly one kind of key exchange material. A packet with both, or
     // the wrong one, is malformed rather than something to guess at.
     let well_formed = match packet.v {
         ENVELOPE_V3                    => packet.client_pk.is_empty() && packet.kem_ct.len() == alterion_ecdh::XWING_CT_LEN,
-        ENVELOPE_V2 | ENVELOPE_LEGACY  => packet.kem_ct.is_empty() && packet.client_pk.len() == 32,
+        ENVELOPE_V4                    => packet.client_pk.is_empty() && packet.kem_ct.len() == alterion_ecdh::CNSA_KEM_CT_LEN,
+        ENVELOPE_V2 | ENVELOPE_LEGACY  => packet.kem_ct.is_empty() && packet.client_pk.len() == 32 && packet.hdr.is_empty(),
         other                          => return Err(SerializerError::UnsupportedVersion(other)),
     };
     if !well_formed {
         return Err(SerializerError::Malformed);
     }
+    Ok(packet)
+}
+
+/// Server side: [`parse_packet`], then the timestamp window.
+pub fn deserialize_packet(data: &[u8]) -> Result<Request, SerializerError> {
+    let packet = parse_packet(data)?;
     // `ts` is attacker-chosen at this point: plain `-` and `abs()` overflow at the extremes
     // (a panic with overflow checks on, a wrapped value that PASSES the window without).
     let in_window = packet.ts
@@ -429,6 +549,7 @@ pub fn deserialize_packet(data: &[u8]) -> Result<Request, SerializerError> {
 /// opened when the `legacy_envelope` feature is on.
 pub fn unwrap_session_key(packet: &Request, wrap_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, SerializerError> {
     let bytes = match packet.v {
+        ENVELOPE_V4 => super::v4::unwrap_session_key_v4(packet, wrap_key).map(|k| k.to_vec()).map_err(|_| crate::tools::crypt::CryptError::DecryptionError("authentication failed".into())),
         ENVELOPE_V3 => {
             let aad = kx_aad_v3(&packet.key_id, &packet.kem_ct, packet.ts, &packet.ctx);
             aes_decrypt_aad(&packet.kx, wrap_key, &aad)
@@ -455,6 +576,7 @@ pub fn unwrap_session_key(packet: &Request, wrap_key: &[u8; 32]) -> Result<Zeroi
 /// plaintext the client packed (msgpack `ByteBuf` of deflate-compressed JSON).
 pub fn open_request_data(packet: &Request, enc_key: &[u8; 32]) -> Result<Vec<u8>, SerializerError> {
     match packet.v {
+        ENVELOPE_V4 => super::v4::open_request_data_v4(packet, enc_key).map_err(|_| crate::tools::crypt::CryptError::DecryptionError("authentication failed".into())),
         ENVELOPE_V3 => {
             let aad = request_aad_v3(&packet.key_id, &packet.kem_ct, &packet.kx, packet.ts, &packet.ctx);
             let req_key = derive_request_key(enc_key);
@@ -514,6 +636,7 @@ pub fn build_signed_response_versioned(
 ) -> Result<Vec<u8>, SerializerError> {
     match version {
         ENVELOPE_V2 | ENVELOPE_V3 => seal_v2(json_bytes, enc_key, RESPONSE_AAD),
+        ENVELOPE_V4 => super::v4::seal_v4(json_bytes, enc_key, super::v4::RESPONSE_AAD_V4),
         #[cfg(feature = "legacy_envelope")]
         ENVELOPE_LEGACY => build_signed_response_raw_v1(json_bytes, enc_key),
         other => Err(SerializerError::UnsupportedVersion(other)),
@@ -538,6 +661,7 @@ pub fn build_stream_frame(
         .map_err(|e| SerializerError::Serialize(e.to_string()))?;
     match version {
         ENVELOPE_V2 | ENVELOPE_V3 => seal_v2(&frame_bytes, enc_key, &stream_frame_aad(seq)),
+        ENVELOPE_V4 => super::v4::seal_v4(&frame_bytes, enc_key, &super::v4::stream_frame_aad_v4(seq)),
         #[cfg(feature = "legacy_envelope")]
         ENVELOPE_LEGACY => build_signed_response_raw_v1(&frame_bytes, enc_key),
         other => Err(SerializerError::UnsupportedVersion(other)),
@@ -637,6 +761,7 @@ fn build_request_inner<T: Serialize>(
         v:         ENVELOPE_V2,
         ctx:       ctx.to_owned(),
         kem_ct:    ByteBuf::new(),
+        hdr:       ByteBuf::new(),
     };
     Ok((serialize(&packet)?, enc_key))
 }
@@ -646,6 +771,7 @@ fn build_request_inner_v3<T: Serialize>(
     server_pk: &[u8],
     key_id:    String,
     ctx:       &str,
+    headers:   &[(&str, &str)],
 ) -> Result<(Vec<u8>, [u8; 32]), SerializerError> {
     let json_bytes = serde_json::to_vec(value)
         .map_err(|e| SerializerError::Serialize(e.to_string()))?;
@@ -668,6 +794,7 @@ fn build_request_inner_v3<T: Serialize>(
         &msgpacked, &req_key,
         &request_aad_v3(&key_id, &kem_ct, &kx, ts, ctx),
     ).map_err(|e| SerializerError::Serialize(e.to_string()))?;
+    let hdr = seal_headers(headers, &req_key, &kx)?;
 
     let packet = Request {
         data:      ByteBuf::from(encrypted),
@@ -678,6 +805,7 @@ fn build_request_inner_v3<T: Serialize>(
         v:         ENVELOPE_V3,
         ctx:       ctx.to_owned(),
         kem_ct:    ByteBuf::from(kem_ct),
+        hdr:       ByteBuf::from(hdr),
     };
     Ok((serialize(&packet)?, enc_key))
 }
@@ -706,7 +834,7 @@ pub fn build_request_packet<T: Serialize>(
     server_pk: &[u8],
     key_id:    String,
 ) -> Result<(Vec<u8>, [u8; 32]), SerializerError> {
-    build_request_inner_v3(value, server_pk, key_id, "")
+    build_request_inner_v3(value, server_pk, key_id, "", &[])
 }
 
 /// Same as [`build_request_packet`] but binds the packet to the request it will travel on.
@@ -718,7 +846,26 @@ pub fn build_request_packet_with_context<T: Serialize>(
     key_id:    String,
     ctx:       &str,
 ) -> Result<(Vec<u8>, [u8; 32]), SerializerError> {
-    build_request_inner_v3(value, server_pk, key_id, ctx)
+    build_request_inner_v3(value, server_pk, key_id, ctx, &[])
+}
+
+/// Same as [`build_request_packet_with_context`], and additionally seals `headers` into the
+/// packet (`(name, value)` pairs; names are lower-cased).
+///
+/// Put credentials here, not in plain HTTP headers. A plain `Authorization` header is readable
+/// by whoever terminates TLS (a CDN, a proxy), and sealing a request needs no secret, so that
+/// party can attach the stolen credential to a sealed request of its own and read the sealed
+/// reply. A sealed header is readable only by the server. The server accepts the names listed
+/// in the interceptor's `sealed_headers`, and with `require_sealed_credentials` refuses the
+/// same names when they arrive in the clear.
+pub fn build_request_packet_with_headers<T: Serialize>(
+    value:     &T,
+    server_pk: &[u8],
+    key_id:    String,
+    ctx:       &str,
+    headers:   &[(&str, &str)],
+) -> Result<(Vec<u8>, [u8; 32]), SerializerError> {
+    build_request_inner_v3(value, server_pk, key_id, ctx, headers)
 }
 
 /// Builds a v2 (PRE-QUANTUM, X25519 only) request packet.
@@ -746,7 +893,7 @@ pub fn build_request_packet_v2_with_context<T: Serialize>(
 
 /// The exact context string the server derives from an incoming request.
 pub fn request_context(method: &str, path: &str) -> String {
-    format!("{method} {path}")
+    format!("{} {path}", method.to_ascii_uppercase())
 }
 
 /// Builds a LEGACY (v1) request packet: no `v`, no AAD, body under `enc_key` directly.

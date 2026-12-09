@@ -24,7 +24,7 @@ use alterion_encrypt::tools::serializer::{
     build_signed_response_raw, build_stream_frame, compress, decode_request_payload,
     decode_response_packet, decode_stream_frame, derive_request_key, derive_response_key,
     derive_response_mac_key_v2, derive_wrap_key_v3, deserialize, kx_aad_v3, open_request_data,
-    request_aad_v3, serialize, stream_frame_aad, unwrap_session_key, Request, ENVELOPE_V3,
+    request_aad_v3, headers_aad_v3, open_request_headers, serialize, stream_frame_aad, unwrap_session_key, Request, ENVELOPE_V3,
     RESPONSE_AAD,
 };
 use alterion_encrypt::{verify_served_key, IdentityKey};
@@ -39,6 +39,7 @@ const CTX:     &str = "POST /api/example";
 /// 2100-01-01T00:00:00Z, so the frozen signature never expires under test.
 const EXPIRY:  i64  = 4_102_444_800;
 const ENC_KEY: [u8; 32] = [0x42; 32];
+const HEADER_VALUE: &str = "Bearer kat-token-0001";
 
 fn h(b: &[u8]) -> String { hex::encode(b) }
 fn unhex(v: &Value) -> Vec<u8> { hex::decode(v.as_str().expect("hex string")).expect("hex") }
@@ -80,6 +81,24 @@ fn generate() -> Value {
         v:         ENVELOPE_V3,
         ctx:       CTX.into(),
         kem_ct:    ByteBuf::from(kem_ct.clone()),
+        hdr:       ByteBuf::new(),
+    }).unwrap();
+
+    // The same packet again, carrying a sealed header block.
+    let header_map: std::collections::BTreeMap<String, String> = [("authorization".to_owned(), HEADER_VALUE.to_owned())].into();
+    let hdr_aad = headers_aad_v3(&kx);
+    let hdr = aes_encrypt_aad(&serialize(&header_map).unwrap(), &derive_request_key(&ENC_KEY), &hdr_aad).unwrap();
+    let data2 = aes_encrypt_aad(&msgpacked, &derive_request_key(&ENC_KEY), &req_aad).unwrap();
+    let packet_with_headers = serialize(&Request {
+        data:      ByteBuf::from(data2),
+        kx:        ByteBuf::from(kx.clone()),
+        client_pk: ByteBuf::new(),
+        key_id:    KEY_ID.into(),
+        ts:        TS,
+        v:         ENVELOPE_V3,
+        ctx:       CTX.into(),
+        kem_ct:    ByteBuf::from(kem_ct.clone()),
+        hdr:       ByteBuf::from(hdr),
     }).unwrap();
 
     let response = build_signed_response_raw(&json_bytes, &ENC_KEY).unwrap();
@@ -117,6 +136,12 @@ fn generate() -> Value {
             "request_aad": h(&req_aad),
             "payload": payload(),
             "packet": h(&packet),
+        },
+        "request_with_headers": {
+            "note": "same key exchange and kx as request; adds the sealed header block (SPEC.md section 4.4)",
+            "headers": { "authorization": HEADER_VALUE },
+            "hdr_aad": h(&hdr_aad),
+            "packet": h(&packet_with_headers),
         },
         "response": {
             "aad": h(RESPONSE_AAD),
@@ -203,6 +228,31 @@ fn the_frozen_request_packet_opens_and_a_changed_field_does_not() {
     assert!(!reopen(&|p| p.ctx = "POST /api/other".into()), "ctx is authenticated");
     assert!(!reopen(&|p| p.kem_ct[0] ^= 1), "kem_ct is authenticated");
     assert!(!reopen(&|p| { let n = p.data.len(); p.data[n - 1] ^= 1 }), "data is authenticated");
+}
+
+#[test]
+fn the_frozen_sealed_headers_open_and_cannot_be_moved_or_changed() {
+    let v = frozen();
+    let wrap_key = key32(&v["key_exchange"]["wrap_key"]);
+    let r = &v["request_with_headers"];
+    let packet: Request = deserialize(&unhex(&r["packet"])).unwrap();
+    assert_eq!(h(&headers_aad_v3(&packet.kx)), r["hdr_aad"]);
+    let enc_key = unwrap_session_key(&packet, &wrap_key).unwrap();
+    assert!(open_request_data(&packet, &enc_key).is_ok());
+    let headers = open_request_headers(&packet, &enc_key).unwrap();
+    assert_eq!(headers, vec![("authorization".to_owned(), r["headers"]["authorization"].as_str().unwrap().to_owned())]);
+
+    // A changed block fails; so does the block under another packet's `kx`.
+    let mut p: Request = deserialize(&unhex(&r["packet"])).unwrap();
+    let n = p.hdr.len();
+    p.hdr[n - 1] ^= 1;
+    assert!(open_request_headers(&p, &enc_key).is_err());
+    let mut p: Request = deserialize(&unhex(&r["packet"])).unwrap();
+    p.kx[0] ^= 1;
+    assert!(open_request_headers(&p, &enc_key).is_err());
+    // A packet without the block has no headers, and that is not an error.
+    let plain: Request = deserialize(&unhex(&v["request"]["packet"])).unwrap();
+    assert!(open_request_headers(&plain, &enc_key).unwrap().is_empty());
 }
 
 #[test]

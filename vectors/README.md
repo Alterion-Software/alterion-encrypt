@@ -3,7 +3,9 @@
 | File | Made by | Contents |
 | ---- | ------- | -------- |
 | `xwing-draft06.json` | draft-connolly-cfrg-xwing-kem-06, Appendix C (published) | The three official X-Wing vectors |
-| `alterion-v3.json` | this crate, `tests/vectors.rs` | Frozen values for the Alterion envelope: wrap key, key schedule, associated data, a sealed request, a sealed response, stream frames, a signed served key |
+| `mlkem1024-p384-draft04.json` | draft-irtf-cfrg-concrete-hybrid-kems-04, Appendix B.3 (published; one added field, see the `alterion-ecdh` vectors README) | The ten official `MLKEM1024-P384` vectors |
+| `alterion-v4.json` | this crate, `tests/v4.rs` | Frozen values for envelope v4 (the CNSA 2.0 parameter profile): the same items as the v3 file, starting from the first official `MLKEM1024-P384` vector. Regenerate with `ALTERION_REGEN_VECTORS=1 cargo test --test v4` |
+| `alterion-v3.json` | this crate, `tests/vectors.rs` | Frozen values for the Alterion envelope: wrap key, key schedule, associated data, a sealed request, the same request with a sealed header block, a sealed response, stream frames, a signed served key |
 
 `alterion-v3.json` starts from the first official X-Wing vector (its public key, ciphertext and
 shared secret), so every later value follows from a published answer. `SPEC.md` defines each

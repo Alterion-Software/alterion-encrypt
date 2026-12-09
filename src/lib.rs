@@ -86,17 +86,26 @@
 
 pub mod interceptor;
 pub mod key_endpoints;
+pub mod ratelimit;
 pub mod tools;
 
 pub use alterion_ecdh::{
     KeyStore, KeyEntry, EcdhError, HandshakeStore, ServedKey,
     init_key_store, init_handshake_store, init_handshake_raw,
     start_rotation, get_current_public_key, get_current_public_key_raw,
-    decapsulate, decapsulate_ephemeral, decapsulate_ephemeral_with,
-    ecdh, init_handshake, ecdh_ephemeral, ecdh_ephemeral_with, prune_handshakes,
-    IdentityKey, IdentityError, SignedServedKey, verify_served_key, verify_served_key_legacy,
+    decapsulate, decapsulate_ephemeral_with,
+    ecdh, init_handshake, ecdh_ephemeral_with, prune_handshakes,
+    IdentityKey, IdentityError, KeyKind, key_kind, verify_served_key_kind, SignedServedKey, verify_served_key, verify_served_key_legacy,
     get_current_public_key_signed, init_handshake_signed,
     XWING_PK_LEN, XWING_CT_LEN, IDENTITY_PK_LEN, IDENTITY_SIG_LEN,
 };
-pub use tools::helper::pstore::load_or_generate_identity;
-pub use key_endpoints::KeyEndpoints;
+#[allow(deprecated)]
+pub use alterion_ecdh::{decapsulate_ephemeral, ecdh_ephemeral};
+pub use tools::helper::pstore::{load_or_generate_cnsa_identity, load_or_generate_identity};
+pub use alterion_ecdh::{
+    cnsa_kem_encapsulate, decapsulate_cnsa, decapsulate_cnsa_ephemeral_with, verify_served_key_v4,
+    CnsaIdentityKey, CnsaSignedKey, CNSA_KEM_PK_LEN, CNSA_KEM_CT_LEN, CNSA_IDENTITY_PK_LEN, CNSA_IDENTITY_SIG_LEN,
+};
+pub use tools::v4::ENVELOPE_V4;
+pub use key_endpoints::{HandshakeRefused, KeyEndpoints};
+pub use ratelimit::{client_key, ClientLimiter, DEFAULT_HANDSHAKES_PER_MINUTE};
