@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 1.10.x  | Yes       |
-| 1.9.x   | Security fixes only, until the v2 envelope rollout completes |
-| < 1.9   | No        |
+| 2.0.x   | Yes       |
+| 1.10.x  | Security fixes only, while deployments move to the v3 envelope |
+| < 1.10  | No        |
 
 ## Reporting a Vulnerability
 
@@ -23,3 +23,10 @@ Please include:
 - Any potential impact or severity assessment
 
 You can expect an acknowledgement within **72 hours**. We will work with you to understand and resolve the issue, and will coordinate a disclosure timeline.
+
+## Design documents
+
+- `SPEC.md`: the wire format.
+- `THREAT-MODEL.md`: what is and is not defended, and what a deployer must do.
+- `SECURITY-REVIEW.md`: the record of internal reviews and the known open items. No independent audit has been done.
+- `vectors/`: test vectors for checking this or another implementation.

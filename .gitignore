@@ -2,6 +2,3 @@
 Cargo.lock
 src/bin/
 .claude
-
-# Test suites are kept out of the published crate and out of git, like src/bin/roundtrip_helper.rs
-/tests/

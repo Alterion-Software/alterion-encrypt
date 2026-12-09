@@ -1,6 +1,6 @@
 [package]
 name = "alterion-encrypt"
-version = "2.0.0"
+version = "2.0.1"
 authors = ["Alterion Software"]
 edition = "2024"
 description = "Hybrid post-quantum key exchange (X-Wing: X25519 + ML-KEM-768), AES-256-GCM session encryption, Argon2id password hashing, and the MessagePack/deflate request-response pipeline with an Actix-web interceptor."

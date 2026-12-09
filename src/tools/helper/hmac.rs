@@ -31,38 +31,38 @@ mod tests {
 
     #[test]
     fn sign_produces_32_bytes() {
-        assert_eq!(sign(b"test payload", &[0xABu8; 32]).len(), 32);
+        assert_eq!(sign(b"test payload", [0xABu8; 32]).len(), 32);
     }
 
     #[test]
     fn sign_is_deterministic() {
         let key  = [0x55u8; 32];
         let data = b"alterion-enc-pipeline";
-        assert_eq!(sign(data, &key), sign(data, &key));
+        assert_eq!(sign(data, key), sign(data, key));
     }
 
     #[test]
     fn sign_differs_per_key() {
-        assert_ne!(sign(b"same data", &[0x01u8; 32]), sign(b"same data", &[0x02u8; 32]));
+        assert_ne!(sign(b"same data", [0x01u8; 32]), sign(b"same data", [0x02u8; 32]));
     }
 
     #[test]
     fn verify_passes_for_correct_hmac() {
         let key = [0xDEu8; 32];
-        let sig = sign(b"verify me", &key);
-        assert!(verify(b"verify me", &key, &sig));
+        let sig = sign(b"verify me", key);
+        assert!(verify(b"verify me", key, &sig));
     }
 
     #[test]
     fn verify_fails_for_tampered_data() {
         let key = [0xDEu8; 32];
-        let sig = sign(b"original", &key);
-        assert!(!verify(b"tampered", &key, &sig));
+        let sig = sign(b"original", key);
+        assert!(!verify(b"tampered", key, &sig));
     }
 
     #[test]
     fn verify_fails_for_wrong_key() {
-        let sig = sign(b"data", &[0x01u8; 32]);
-        assert!(!verify(b"data", &[0x02u8; 32], &sig));
+        let sig = sign(b"data", [0x01u8; 32]);
+        assert!(!verify(b"data", [0x02u8; 32], &sig));
     }
 }

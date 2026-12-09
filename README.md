@@ -459,6 +459,13 @@ the response must be discarded.
 
 ---
 
+## Security documents
+
+- [`SPEC.md`](SPEC.md): the wire format, precise enough to write a second implementation.
+- [`THREAT-MODEL.md`](THREAT-MODEL.md): what is defended, what is not, and what a deployer must do.
+- [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md): the record of internal reviews and the known open items. No independent audit has been done.
+- [`vectors/`](vectors/README.md): frozen vectors for the envelope, checked by this crate and by the npm package.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Open an issue before writing any code.

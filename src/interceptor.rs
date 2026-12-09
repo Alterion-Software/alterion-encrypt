@@ -385,7 +385,9 @@ where
                  `legacy_envelope` feature; legacy packets will be refused."
             );
         }
-        if accept_legacy {
+        // `require_post_quantum` refuses legacy packets whatever this flag says, so warning about
+        // them then would describe a door that is already shut.
+        if accept_legacy && !self.require_post_quantum {
             tracing::warn!(
                 "alterion-encrypt: legacy (v1) envelopes are accepted. Their timestamp is not \
                  authenticated, so static-key packets are replayable after the replay store TTL. \
@@ -612,11 +614,10 @@ where
                                 if !is_new {
                                     return Err(rejected("replay"));
                                 }
-                            } else if let Some(mem) = &memory_replay_store {
-                                if !mem.is_new_hash(&kx_hash) {
+                            } else if let Some(mem) = &memory_replay_store
+                                && !mem.is_new_hash(&kx_hash) {
                                     return Err(rejected("replay"));
                                 }
-                            }
 
                             // From here the bytes are authenticated as the client's own, so a
                             // malformed payload is the client's bug and may be told apart.
