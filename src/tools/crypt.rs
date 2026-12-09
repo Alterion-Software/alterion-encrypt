@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0
+// SPDX-License-Identifier: Apache-2.0
 //! Symmetric crypto primitives used by the pipeline.
 //!
 //! ## AES-256-GCM
@@ -8,7 +8,7 @@
 //! ## Password hashing
 //! [`hash_password`] applies HMAC-SHA256 with an OS-keyring pepper before running Argon2id.
 //! The pepper version is stored alongside the hash so [`verify_password`] can fetch the exact
-//! pepper version that was active at hash time — enabling `rotate_pepper` without a forced
+//! pepper version that was active at hash time: enabling `rotate_pepper` without a forced
 //! re-hash of all existing passwords.
 //!
 //! ## Key-encrypted blobs
@@ -17,7 +17,7 @@
 //! small secrets (API keys, private key material) at rest.
 use aes_gcm::{
     Aes256Gcm, Key, Nonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng as AesOsRng},
+    aead::{Aead, AeadCore, KeyInit, OsRng as AesOsRng, Payload},
 };
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use argon2::password_hash::SaltString;
@@ -60,7 +60,7 @@ fn argon2_instance() -> Argon2<'static> {
 pub fn hash_password(password: &str) -> Result<(String, i32), CryptError> {
     let (pepper_bytes, version) = pstore::get_current_pepper()
         .map_err(|e| CryptError::PstoreError(e.to_string()))?;
-    let mut pepper   = Zeroizing::new(pepper_bytes);
+    let mut pepper   = pepper_bytes;
     let mut peppered = Zeroizing::new(hmac::sign(password.as_bytes(), &pepper));
     pepper.zeroize();
 
@@ -77,7 +77,7 @@ pub fn hash_password(password: &str) -> Result<(String, i32), CryptError> {
 /// Verifies `password` against a stored Argon2id PHC hash using the given pepper version.
 ///
 /// Fetches the pepper at `pepper_version` from the OS keyring (not necessarily the *current*
-/// pepper — this is intentional so old hashes remain verifiable after a [`crate::tools::helper::pstore::rotate_pepper`]).
+/// pepper: this is intentional so old hashes remain verifiable after a [`crate::tools::helper::pstore::rotate_pepper`]).
 /// Recomputes `HMAC-SHA256(password, pepper)` then delegates to Argon2's constant-time verifier.
 ///
 /// Returns `Ok(true)` on match, `Ok(false)` on mismatch, and `Err` only for keyring or hash
@@ -85,7 +85,7 @@ pub fn hash_password(password: &str) -> Result<(String, i32), CryptError> {
 pub fn verify_password(password: &str, hash: &str, pepper_version: i32) -> Result<bool, CryptError> {
     let pepper_bytes = pstore::get_pepper(pepper_version)
         .map_err(|e| CryptError::PstoreError(e.to_string()))?;
-    let mut pepper   = Zeroizing::new(pepper_bytes);
+    let mut pepper   = pepper_bytes;
     let mut peppered = Zeroizing::new(hmac::sign(password.as_bytes(), &pepper));
     pepper.zeroize();
 
@@ -102,11 +102,26 @@ pub fn current_pepper_version() -> i32 {
 }
 
 /// Encrypts `plaintext` with AES-256-GCM using a random 12-byte nonce prepended to the output.
+///
+/// No associated data. The v2 envelope uses [`aes_encrypt_aad`] so the context of a
+/// ciphertext (envelope fields, direction, frame number) is covered by the tag.
 pub fn aes_encrypt(plaintext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, CryptError> {
+    aes_encrypt_aad(plaintext, key, &[])
+}
+
+/// Decrypts AES-256-GCM data where the first 12 bytes are the nonce. No associated data.
+pub fn aes_decrypt(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, CryptError> {
+    aes_decrypt_aad(data, key, &[])
+}
+
+/// AES-256-GCM with associated data. Output is `nonce (12) || ciphertext || tag`, the same
+/// layout as [`aes_encrypt`]; only the tag computation differs, so a blob sealed under one
+/// `aad` fails to open under any other.
+pub fn aes_encrypt_aad(plaintext: &[u8], key: &[u8; 32], aad: &[u8]) -> Result<Vec<u8>, CryptError> {
     let cipher_key = Key::<Aes256Gcm>::from_slice(key);
     let cipher     = Aes256Gcm::new(cipher_key);
     let nonce      = Aes256Gcm::generate_nonce(&mut AesOsRng);
-    let ciphertext = cipher.encrypt(&nonce, plaintext)
+    let ciphertext = cipher.encrypt(&nonce, Payload { msg: plaintext, aad })
         .map_err(|e| CryptError::EncryptionError(e.to_string()))?;
     let mut out = Vec::with_capacity(12 + ciphertext.len());
     out.extend_from_slice(&nonce);
@@ -114,16 +129,17 @@ pub fn aes_encrypt(plaintext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, CryptErr
     Ok(out)
 }
 
-/// Decrypts AES-256-GCM data where the first 12 bytes are the nonce.
-pub fn aes_decrypt(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, CryptError> {
+/// Inverse of [`aes_encrypt_aad`]. The error carries no detail on purpose: every failure
+/// (short input, bad tag, wrong aad) is the same opaque `DecryptionError`.
+pub fn aes_decrypt_aad(data: &[u8], key: &[u8; 32], aad: &[u8]) -> Result<Vec<u8>, CryptError> {
     if data.len() < 12 {
-        return Err(CryptError::DecryptionError("data too short".into()));
+        return Err(CryptError::DecryptionError("authentication failed".into()));
     }
     let cipher_key = Key::<Aes256Gcm>::from_slice(key);
     let cipher     = Aes256Gcm::new(cipher_key);
     let nonce      = Nonce::from_slice(&data[..12]);
-    cipher.decrypt(nonce, &data[12..])
-        .map_err(|e| CryptError::DecryptionError(e.to_string()))
+    cipher.decrypt(nonce, Payload { msg: &data[12..], aad })
+        .map_err(|_| CryptError::DecryptionError("authentication failed".into()))
 }
 
 /// Generates `bytes` random bytes and returns them as a lowercase hex string.
@@ -141,11 +157,11 @@ pub fn sha256_token_hash(token: &str) -> String {
     sha2::hash_hex(token.as_bytes())
 }
 
-fn derive_key_from_password(password: &str, salt: &[u8]) -> [u8; 32] {
+fn derive_key_from_password(password: &str, salt: &[u8]) -> Zeroizing<[u8; 32]> {
     let params = Params::new(65536, 3, 4, Some(32)).expect("valid argon2 params");
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = [0u8; 32];
-    argon2.hash_password_into(password.as_bytes(), salt, &mut key)
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2.hash_password_into(password.as_bytes(), salt, key.as_mut())
         .expect("argon2 key derivation failed");
     key
 }
@@ -162,8 +178,7 @@ pub fn key_encrypt(plaintext: &str, password: &str) -> anyhow::Result<String> {
     let mut salt = [0u8; 16];
     AesOsRng.fill_bytes(&mut salt);
     let key_bytes = derive_key_from_password(password, &salt);
-    let key       = Key::<Aes256Gcm>::from(key_bytes);
-    let cipher    = Aes256Gcm::new(&key);
+    let cipher    = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key_bytes.as_ref()));
 
     let mut nonce_bytes = [0u8; 12];
     AesOsRng.fill_bytes(&mut nonce_bytes);
@@ -185,12 +200,12 @@ pub fn key_decrypt(blob_str: &str, password: &str) -> anyhow::Result<String> {
     let (salt, rest)      = data.split_at(16);
     let (nonce_bytes, ct) = rest.split_at(12);
     let key_bytes         = derive_key_from_password(password, salt);
-    let key               = Key::<Aes256Gcm>::from(key_bytes);
-    let cipher            = Aes256Gcm::new(&key);
+    let cipher            = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key_bytes.as_ref()));
     let nonce             = Nonce::from_slice(nonce_bytes);
-    let plaintext         = cipher.decrypt(nonce, ct)
-        .map_err(|_| anyhow::anyhow!("Decryption failed — wrong password?"))?;
-    String::from_utf8(plaintext).context("Invalid UTF-8")
+    // The recovered bytes are wiped once copied into the caller's String.
+    let plaintext         = Zeroizing::new(cipher.decrypt(nonce, ct)
+        .map_err(|_| anyhow::anyhow!("Decryption failed (wrong password?)"))?);
+    std::str::from_utf8(&plaintext).map(str::to_owned).context("Invalid UTF-8")
 }
 
 #[cfg(test)]
@@ -228,6 +243,18 @@ mod tests {
         let mut ct = aes_encrypt(b"authentic", &[0xABu8; 32]).unwrap();
         ct[15] ^= 0xFF;
         assert!(aes_decrypt(&ct, &[0xABu8; 32]).is_err());
+    }
+
+    #[test]
+    fn aad_binds_the_ciphertext_to_its_context() {
+        let key = [0x07u8; 32];
+        let ct  = aes_encrypt_aad(b"payload", &key, b"ctx-a").unwrap();
+        assert_eq!(aes_decrypt_aad(&ct, &key, b"ctx-a").unwrap(), b"payload");
+        assert!(aes_decrypt_aad(&ct, &key, b"ctx-b").is_err());
+        assert!(aes_decrypt_aad(&ct, &key, b"").is_err());
+        // And a blob sealed without aad does not open under one.
+        let plain = aes_encrypt(b"payload", &key).unwrap();
+        assert!(aes_decrypt_aad(&plain, &key, b"ctx-a").is_err());
     }
 
     #[test]

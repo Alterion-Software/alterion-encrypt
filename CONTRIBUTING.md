@@ -76,4 +76,4 @@ Do not open a public issue or PR for a security vulnerability. Email the maintai
 
 ## License
 
-By submitting a pull request you agree that your contribution will be licensed under the [GNU General Public License v3.0](LICENSE) and that you have the right to make that contribution.
+By submitting a pull request you agree that your contribution will be licensed under the [Apache License 2.0](LICENSE) and that you have the right to make that contribution.

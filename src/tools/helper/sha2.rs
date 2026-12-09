@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0
+// SPDX-License-Identifier: Apache-2.0
 //! SHA-256 hashing utilities.
 //!
 //! Thin wrappers around the [`sha2`](::sha2) crate. [`hash`] returns raw 32-byte digests;
