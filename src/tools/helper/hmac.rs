@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0
+// SPDX-License-Identifier: Apache-2.0
 //! HMAC-SHA256 signing and verification.
 //!
 //! [`sign`] produces a 32-byte tag and [`verify`] checks one using the constant-time

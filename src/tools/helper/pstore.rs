@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0
+// SPDX-License-Identifier: Apache-2.0
 //! OS-keyring pepper store for the Argon2id password hasher.
 //!
 //! ## What is a pepper?

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0
+// SPDX-License-Identifier: Apache-2.0
 //! Symmetric crypto primitives used by the pipeline.
 //!
 //! ## AES-256-GCM

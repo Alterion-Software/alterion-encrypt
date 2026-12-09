@@ -474,7 +474,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Open an issue before writing any code.
 
 ## License
 
-GNU General Public License v3.0 — see [LICENSE](LICENSE).
+Apache License 2.0, see [LICENSE](LICENSE).
 
 ---
 

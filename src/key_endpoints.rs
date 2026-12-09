@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0
+// SPDX-License-Identifier: Apache-2.0
 //! The JSON a server's key endpoints return, in one place.
 //!
 //! Every Alterion backend exposes the same three routes, and the JavaScript clients parse one
